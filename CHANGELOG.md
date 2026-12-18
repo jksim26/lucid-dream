@@ -1,12 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.23.0 (2026-12-18)
 
 - MCP Events: `events/list`, `events/subscribe` and `events/unsubscribe`, with
   one event, `message.new` (a new message for the subscribing agent), delivered
   as pointer-only, Standard Webhooks-signed POSTs. `initialize` advertises the
   `events` capability and accepts protocol versions 2026-07-28 and 2025-11-25.
   The Claude Code channel keeps negotiating the versions it did before.
+- `send` now also accepts recipients that have a configured webhook in
+  `.lucid/webhooks.json` (such as local `--stdio` agents without a bearer
+  token), in addition to agents with tokens.
+- Dream prompt: one-sentence Why for lessons; Rules carry an incident count and
+  the latest link only.
 
 ## 0.22.0 (2026-11-22)
 
