@@ -573,10 +573,18 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
         "send" => {
             let to = required("to")?;
             let body = required("text")?;
-            // With tokens issued, a recipient must be an agent that can actually log in.
-            let known: Vec<String> = Tokens::load(&tokens::path(store.root()))
+            // With tokens issued, a recipient must be an agent that can actually log in
+            // or be woken by a configured webhook (such as a local `--stdio` agent).
+            let mut known: Vec<String> = Tokens::load(&tokens::path(store.root()))
                 .map(|t| t.agents().map(str::to_string).collect())
                 .unwrap_or_default();
+            if !known.is_empty() {
+                for agent in webhook::load(&webhook::path(store.root())).into_keys() {
+                    if !known.contains(&agent) {
+                        known.push(agent);
+                    }
+                }
+            }
             if to != EVERYONE && !known.is_empty() && !known.contains(&to) {
                 Err(StoreError::Invalid(format!(
                     "no agent named {to:?}; known agents: {}",
@@ -1343,5 +1351,27 @@ mod tests {
             )["isError"],
             false
         );
+
+        // A local agent with a configured webhook (and no bearer token) is also known.
+        let (url, rx) = events::tests::receiver(200);
+        webhook::set(&webhook::path(&t.0), "messenger", &url, None).unwrap();
+        let still_bad = call(
+            &s,
+            "claude",
+            "send",
+            json!({ "to": "gemini", "text": "hi" }),
+        );
+        assert_eq!(still_bad["isError"], true);
+        assert!(text(&still_bad).contains("known agents: codex, messenger"));
+        let sent = call(
+            &s,
+            "claude",
+            "send",
+            json!({ "to": "messenger", "text": "hi messenger" }),
+        );
+        assert_eq!(sent["isError"], false);
+        assert!(text(&sent).contains("woke messenger"));
+        let delivery = events::tests::wait(&rx);
+        assert!(delivery.body.contains("\"to\":\"messenger\""));
     }
 }
