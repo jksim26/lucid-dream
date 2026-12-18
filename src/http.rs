@@ -64,17 +64,7 @@ pub fn serve_all(listeners: Vec<(SocketAddr, App)>) -> Result<(), String> {
             "lucid-dream: serving {} at http://{addr}/mcp{scope}",
             app.store.root().display()
         );
-        let router = Router::new()
-            .route("/mcp", post(post_mcp).get(get_mcp))
-            .route(
-                "/mcp/{token}",
-                post(post_mcp_with_path_token).get(get_mcp_with_path_token),
-            )
-            .route("/pair", post(post_pair))
-            .route("/pair/{code}", get(get_pair))
-            .route("/health", get(|| async { "ok" }))
-            .with_state(Arc::new(app));
-        routers.push((addr, router));
+        routers.push((addr, router(app)));
     }
     tokio::runtime::Runtime::new()
         .map_err(|e| e.to_string())?
@@ -107,6 +97,19 @@ pub fn serve_all(listeners: Vec<(SocketAddr, App)>) -> Result<(), String> {
                 _ => Ok(()),
             }
         })
+}
+
+fn router(app: App) -> Router {
+    Router::new()
+        .route("/mcp", post(post_mcp).get(get_mcp))
+        .route(
+            "/mcp/{token}",
+            post(post_mcp_with_path_token).get(get_mcp_with_path_token),
+        )
+        .route("/pair", post(post_pair))
+        .route("/pair/{code}", get(get_pair))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(Arc::new(app))
 }
 
 /// Pairing: a one-time code is exchanged for the token of the agent it was
@@ -159,7 +162,8 @@ async fn get_pair(
 }
 
 async fn post_mcp(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
-    respond(&app, &headers, None, &body)
+    // `events/subscribe` calls the subscriber's endpoint and may wait on it.
+    tokio::task::block_in_place(|| respond(&app, &headers, None, &body))
 }
 
 /// For a client that cannot send a header: the token is the last part of the
@@ -173,7 +177,7 @@ async fn post_mcp_with_path_token(
     if app.only.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    respond(&app, &headers, Some(&token), &body)
+    tokio::task::block_in_place(|| respond(&app, &headers, Some(&token), &body))
 }
 
 /// GET opens a stream that says "a message was sent" each time one is, so a
@@ -250,7 +254,7 @@ fn respond(app: &App, headers: &HeaderMap, path_token: Option<&str>, body: &[u8]
         let reply = mcp::error(Value::Null, -32700, "parse error");
         return (StatusCode::BAD_REQUEST, Json(reply)).into_response();
     };
-    match mcp::handle_from(&app.store, &who, app.only.is_some(), &msg) {
+    match mcp::handle_from(&app.store, &who, app.only.is_some(), app.loopback, &msg) {
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -416,6 +420,161 @@ mod tests {
         let t = Temp::new();
         let door = app(&t, true, Some(("claude", "phone")));
         assert_eq!(identify3(&door, &HeaderMap::new()), Caller::Nobody);
+    }
+
+    use serde_json::json;
+
+    /// The real server on a free port, for as long as the test runs.
+    fn serve(app: App) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                axum::serve(listener, router(app)).await.unwrap();
+            });
+        });
+        format!("http://{}/mcp", rx.recv().unwrap())
+    }
+
+    /// POST one JSON-RPC message; (HTTP status, JSON body or Null).
+    fn rpc(url: &str, token: Option<&str>, method: &str, params: Value) -> (u16, Value) {
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let mut req = ureq::post(url).set("Content-Type", "application/json");
+        if let Some(token) = token {
+            req = req.set("Authorization", &format!("Bearer {token}"));
+        }
+        match req.send_string(&msg.to_string()) {
+            Ok(r) => (
+                r.status(),
+                serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null),
+            ),
+            Err(ureq::Error::Status(code, r)) => (
+                code,
+                serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(Value::Null),
+            ),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    const METHODS: [&str; 4] = [
+        "initialize",
+        "events/list",
+        "events/subscribe",
+        "events/unsubscribe",
+    ];
+
+    #[test]
+    fn events_over_http_on_the_main_listener() {
+        use crate::events::tests::{receiver, sub_params, wait};
+        let t = Temp::new();
+        let file = tokens::path(&t.0);
+        let claude = Tokens::add(&file, "claude", DEFAULT_LABEL).unwrap();
+        let grok = Tokens::add(&file, "grok", DEFAULT_LABEL).unwrap();
+        let url = serve(app(&t, true, None));
+
+        let asked = json!({ "protocolVersion": "2025-11-25" });
+        let (status, init) = rpc(&url, Some(&claude), "initialize", asked);
+        assert_eq!(status, 200);
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(init["result"]["capabilities"]["events"], json!({}));
+        assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
+        let (_, tools) = rpc(&url, Some(&claude), "tools/list", Value::Null);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
+
+        let (status, list) = rpc(&url, Some(&claude), "events/list", json!({}));
+        assert_eq!(status, 200);
+        assert_eq!(list["result"]["events"][0]["name"], "message.new");
+
+        let (hook, rx) = receiver(200);
+        let (status, sub) = rpc(&url, Some(&claude), "events/subscribe", sub_params(&hook));
+        assert_eq!(status, 200, "{sub}");
+        let id = sub["result"]["id"].as_str().unwrap().to_string();
+        wait(&rx); // the handshake
+
+        // grok sends claude a message: claude's endpoint hears of it, without the text.
+        let send =
+            json!({ "name": "send", "arguments": { "to": "claude", "text": "the zebra plan" } });
+        let (_, sent) = rpc(&url, Some(&grok), "tools/call", send);
+        assert_eq!(sent["result"]["isError"], false);
+        let got = wait(&rx);
+        assert_eq!(got.header("x-mcp-subscription-id"), id);
+        assert!(!got.body.contains("zebra"));
+        let body: Value = serde_json::from_str(&got.body).unwrap();
+        assert_eq!(body["data"]["from"], "grok");
+
+        // grok can neither subscribe to claude's messages nor remove claude's subscription.
+        let mut theirs = sub_params(&hook);
+        theirs["arguments"] = json!({ "agent": "claude" });
+        let (_, refused) = rpc(&url, Some(&grok), "events/subscribe", theirs);
+        assert_eq!(refused["error"]["code"], -32024);
+        rpc(&url, Some(&grok), "events/unsubscribe", sub_params(&hook));
+        assert_eq!(crate::events::load(&t.0).unwrap().len(), 1);
+        let (status, gone) = rpc(&url, Some(&claude), "events/unsubscribe", sub_params(&hook));
+        assert_eq!((status, gone["result"].clone()), (200, json!({})));
+        assert!(crate::events::load(&t.0).unwrap().is_empty());
+
+        // No token, or a wrong one: 401 for every method.
+        for method in METHODS {
+            assert_eq!(
+                rpc(&url, None, method, sub_params(&hook)).0,
+                401,
+                "{method}"
+            );
+            let wrong = rpc(&url, Some("ld_wrong"), method, sub_params(&hook));
+            assert_eq!(wrong.0, 401, "{method}");
+        }
+    }
+
+    #[test]
+    fn events_over_http_on_a_door() {
+        use crate::events::tests::sub_params;
+        let t = Temp::new();
+        let file = tokens::path(&t.0);
+        let chatgpt = Tokens::add(&file, "chatgpt", DEFAULT_LABEL).unwrap();
+        let claude = Tokens::add(&file, "claude", DEFAULT_LABEL).unwrap();
+        let url = serve(app(&t, true, Some(("chatgpt", DEFAULT_LABEL))));
+
+        let asked = json!({ "protocolVersion": "2026-07-28" });
+        let (status, init) = rpc(&url, Some(&chatgpt), "initialize", asked);
+        assert_eq!(status, 200);
+        assert_eq!(init["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(init["result"]["capabilities"]["events"], json!({}));
+        let (_, list) = rpc(&url, Some(&chatgpt), "events/list", json!({}));
+        assert_eq!(list["result"]["events"][0]["name"], "message.new");
+        // The token in the path works too, as for the other methods.
+        let (status, _) = rpc(
+            &format!("{url}/{chatgpt}"),
+            None,
+            "events/list",
+            Value::Null,
+        );
+        assert_eq!(status, 200);
+
+        // A door never lets a callback point inside or carry credentials.
+        for inside in [
+            "http://127.0.0.1:9/x",
+            "https://127.0.0.1/x",
+            "https://10.1.2.3/x",
+            "https://169.254.169.254/x",
+            "https://u:p@hooks.example.com/x",
+        ] {
+            let (status, reply) = rpc(&url, Some(&chatgpt), "events/subscribe", sub_params(inside));
+            assert_eq!(status, 200);
+            assert_eq!(reply["error"]["code"], -32602, "{inside}");
+            let said = reply.to_string();
+            assert!(!said.contains("127.0.0.1") && !said.contains("10.1.2.3"));
+            assert!(!said.contains("u:p") && !said.contains("whsec_"));
+        }
+        assert!(crate::events::load(&t.0).unwrap().is_empty());
+
+        // Another agent's token, or none, is refused at this door.
+        for token in [None, Some(claude.as_str()), Some("ld_wrong")] {
+            for method in METHODS {
+                assert_eq!(rpc(&url, token, method, Value::Null).0, 401, "{method}");
+            }
+        }
     }
 
     #[test]

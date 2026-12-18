@@ -6,6 +6,7 @@ mod client;
 mod doctor;
 mod dream;
 mod eval;
+mod events;
 mod hooks;
 mod http;
 mod import;
