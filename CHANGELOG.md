@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- MCP Events: `events/list`, `events/subscribe` and `events/unsubscribe`, with
+  one event, `message.new` (a new message for the subscribing agent), delivered
+  as pointer-only, Standard Webhooks-signed POSTs. `initialize` advertises the
+  `events` capability and accepts protocol versions 2026-07-28 and 2025-11-25.
+  The Claude Code channel keeps negotiating the versions it did before.
+
 ## 0.22.0 (2026-11-22)
 
 - Lessons, the missing procedural memory. `remember` takes an optional `kind`:

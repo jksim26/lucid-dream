@@ -9,6 +9,7 @@ readme = "README.md"
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.3"
@@ -17,3 +18,4 @@ sha2 = "0.10"
 tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "stemmer", "lz4-compression"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
+url = "2"

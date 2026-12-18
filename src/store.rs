@@ -1105,6 +1105,9 @@ impl Store {
         // Every listener, in this process or in a door's, watches this file
         // to learn at once that there is something to fetch.
         let _ = fs::write(self.sent_marker(), &rel);
+        // Subscribers to "a new message for you" are called in the
+        // background; the message is stored whatever happens to them.
+        crate::events::message_stored(&self.root, to, from, &rel, now);
         Ok(Sent {
             path: rel,
             sessions,

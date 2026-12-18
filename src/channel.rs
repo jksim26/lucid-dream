@@ -17,7 +17,11 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::client::Client;
-use crate::mcp::{self, SUPPORTED_VERSIONS};
+use crate::mcp;
+
+/// The versions the channel negotiates: those of the server before events,
+/// since Claude Code will not register a channel that negotiates 2026-07-28.
+const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "Events from this channel are messages that the user's other AI \
 agents (such as grok or codex) sent to you through the lucid-dream memory server. They arrive \

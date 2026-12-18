@@ -396,6 +396,44 @@ environment variable, so it never appears on a command line. `webhook test grok`
 sends a test nudge; `webhook list` and `webhook remove grok` manage it. The
 address and its secret are stored in `.lucid/webhooks.json`, outside git.
 
+**MCP Events, for a client that subscribes itself** (ChatGPT, through its
+door). The server offers the `io.modelcontextprotocol/events` extension
+(advertised as `capabilities.events` and
+`capabilities.extensions["io.modelcontextprotocol/events"]` in `initialize`,
+which accepts protocol versions 2026-07-28 and 2025-11-25 as well as the
+earlier ones). It has one event, `message.new`: a new message for the agent
+whose token made the subscription.
+
+- `events/list` describes the event, its arguments and its payload.
+- `events/subscribe` with `name: "message.new"`, `delivery: { mode: "webhook",
+  url, secret }` and an optional `ttlMs` (default 24 hours, 1 minute to 30
+  days, `null` for none) creates or refreshes the subscription and returns its
+  `id` and `refreshBefore`. The secret is the client's own `whsec_` +
+  base64 of 24 to 64 random bytes. `arguments.agent`, if given, must be the
+  caller's own name: an agent can subscribe only to its own messages. A new
+  subscription must first pass a signed verification request whose
+  `challenge` the endpoint echoes.
+- `events/unsubscribe` with the same `name`, `arguments` and `delivery.url`
+  removes it; it never touches another agent's.
+
+Each delivery is a Standard Webhooks POST (`webhook-id`, `webhook-timestamp`,
+`webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, plus
+`X-MCP-Subscription-Id`). Its body is a pointer only, never the text:
+`{"eventId", "name", "timestamp", "data": {"agent", "message_id", "from",
+"at"}, "cursor": null}`; the agent reads the message with `messages`. The
+`webhook-id` is the `eventId`, fixed per message and subscription, and each is
+sent at most once. Failures are retried three times with backoff, a 410 removes
+the subscription, and storing the message never waits for or depends on the
+delivery. Through a door the callback must be `https://` on a public address,
+without credentials or a fragment; the address is checked again after DNS at
+connect time, and redirects are never followed. The same holds on a main
+listener bound beyond this machine (`--bind 0.0.0.0`); only a main listener on
+loopback may also call back to this machine or the local network, and `http://`
+only to this machine. Subscriptions, secrets included, are kept in
+`.lucid/events/subscriptions.json`, outside git, and changed only under a lock
+that a door in another process respects; a damaged file is refused, never
+written over.
+
 **Waiting hook, for any Claude Code session**, the desktop app included. A
 background hook waits for a message to its session and wakes the session with
 it; see [clients/claude-code](clients/claude-code#live-messages-waiting-hook).
