@@ -151,6 +151,10 @@ pub fn redeem(
         if only.is_some_and(|(a, l)| (a.as_str(), l.as_str()) != (agent, label)) {
             continue;
         }
+        // A login code is for the OAuth login page, never for a token here.
+        if label == LOGIN_LABEL {
+            continue;
+        }
         let hash = pairing["hash"].as_str().unwrap_or("");
         if same(hash.as_bytes(), given.as_bytes()) {
             matched = Some((path, agent.to_string(), label.to_string()));
@@ -169,6 +173,27 @@ pub fn redeem(
     })
 }
 
+/// The label of a code made by `lucid-dream pair chatgpt --oauth`: it signs
+/// the owner in on the OAuth login page and is never exchanged for a token.
+pub const LOGIN_LABEL: &str = "oauth-login";
+
+/// Use up `agent`'s login code if `code` is it. A wrong code changes nothing,
+/// as with `redeem`.
+pub fn consume_login(root: &Path, agent: &str, code: &str) -> bool {
+    let _gate = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let path = file(root, agent, LOGIN_LABEL);
+    let Some(pairing) = read(&path) else {
+        return false;
+    };
+    if pairing["expires"].as_i64().unwrap_or(0) <= unix_now() {
+        let _ = fs::remove_file(&path);
+        return false;
+    }
+    let given = sha256_hex(normal(code).as_bytes());
+    let hash = pairing["hash"].as_str().unwrap_or("");
+    same(hash.as_bytes(), given.as_bytes()) && fs::remove_file(&path).is_ok()
+}
+
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -177,6 +202,20 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::store::tests::Temp;
+
+    #[test]
+    fn a_login_code_signs_in_once_and_never_becomes_a_token() {
+        let t = Temp::new();
+        let root = t.store().root().to_path_buf();
+        let tokens = crate::tokens::path(&root);
+        let code = create(&root, "chatgpt", LOGIN_LABEL, 10).unwrap();
+        assert!(redeem(&root, &tokens, None, &code).is_err());
+        assert!(!consume_login(&root, "chatgpt", "LD-AAAAA-AAAAA-AAAAA"));
+        assert!(!consume_login(&root, "grok", &code));
+        assert!(consume_login(&root, "chatgpt", &code.to_lowercase()));
+        assert!(!consume_login(&root, "chatgpt", &code));
+        assert!(Tokens::load(&tokens).unwrap().is_empty());
+    }
 
     #[test]
     fn a_code_gives_its_agent_a_token_once() {

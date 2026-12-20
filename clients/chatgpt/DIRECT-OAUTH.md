@@ -1,81 +1,86 @@
-# Direct ChatGPT MCP (optional, development)
+# ChatGPT, connected directly (OAuth)
 
-The Sites relay described in [README.md](README.md) is unchanged. It continues
-to use its own bearer door at `/mcp`. Direct MCP uses a separate opt-in endpoint
-on a separately configured loopback-only ChatGPT door:
+The [Sites relay](README.md) lets ChatGPT call lucid-dream's tools, but
+ChatGPT talks to the Site, not to lucid-dream, so it can never subscribe to
+MCP Events and be woken by a message. A direct connection can. ChatGPT's
+"Add custom MCP server" signs in with OAuth only, so the ChatGPT door can
+offer a sign-in of its own: lucid-dream is the authorization server for its
+one owner, and the only way in is a one-time code you make on the machine
+that holds the memory.
 
-- MCP: `https://<public-host>/oauth/mcp` (stateless Streamable HTTP POST)
-- Protected resource discovery:
-  `https://<public-host>/.well-known/oauth-protected-resource/oauth/mcp`
-- OAuth scope: `lucid-dream.chatgpt`
+Both can run at once: the relay keeps using its bearer token at `/mcp`, the
+direct connection uses `/oauth/mcp` on the same door, and neither credential
+opens the other's route.
 
-The endpoint requires OAuth on every MCP request, including discovery and
-Events. GET/DELETE return 405 after authorization; they do not expose the
-legacy SSE stream. MCP Events subscriptions use their existing signed webhook
-transport, not SSE. Existing `/mcp`, path-token, pairing and health routes are
-unchanged; OAuth tokens are not accepted on the bearer routes.
+OpenAI lists custom MCP servers for Business and Enterprise/Edu
+([help page](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)).
+Check that "Add custom MCP server" appears in your ChatGPT before you start.
 
-## Authorization server contract
+## 1. Turn it on (on the machine that holds the memory)
 
-This is an OAuth **resource server**, not an authorization server. Use an
-established HTTPS authorization server; do not build a password login or
-exchange existing Lucid Dream bearer tokens for OAuth tokens.
+Add `--chatgpt-oauth` with the public address of `/oauth/mcp` on the ChatGPT
+door, the same host and port as the door's `/mcp`:
 
-The provider must support the ChatGPT authorization-code flow with S256 PKCE,
-OAuth authorization-server metadata, the exact ChatGPT callback URI and CIMD
-(preferred) or dynamic client registration, and the RFC 8707 resource parameter.
-See [OpenAI authentication](https://developers.openai.com/plugins/build/auth)
-and [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization).
+```bash
+lucid-dream serve --root <memory dir> --doors chatgpt=7883 \
+  --chatgpt-oauth https://<pc-name>.<tailnet>.ts.net:10000/oauth/mcp
+```
 
-Configure the provider to admit only the owner's account and the intended
-ChatGPT client, grant the single scope and audience above, and expose an
-authenticated RFC 7662 introspection endpoint. Its response for an access
-token must include:
+Keep your other `serve` options (`--doors grok=...`, `--dream-at`, ...) as
+they are. `LUCID_OAUTH_RESOURCE` does the same as the flag. No tunnel change
+is needed: the existing Funnel on port 10000 already reaches the door.
 
-- `active: true`, exact `iss`, exact owner `sub`, and exact `client_id`
-- exact canonical resource as `aud` (string or a one-element array)
-- `token_type: "Bearer"`, integer unexpired `exp`, and a valid `nbf` if present
-- `scope` containing `lucid-dream.chatgpt` as a space-delimited scope
+Check it from any browser:
+`https://<pc-name>.<tailnet>.ts.net:10000/.well-known/oauth-authorization-server`
+shows the sign-in endpoints.
 
-A provider that omits any mandatory claim or cannot distinguish access tokens
-from other tokens is not compatible without an appropriate provider-side
-configuration. Token validation does not follow redirects or cache results;
-unavailability fails closed. Credentials and token values are never logged.
+## 2. Connect ChatGPT
 
-## Future deployment prerequisites (not performed)
+1. Make a sign-in code (it works once, for 10 minutes):
 
-Reserve a separate ChatGPT door label, e.g. `chatgpt/oauth`, without rotating
-or replacing the Sites relay's label. The operator will need to create and
-manage this label separately. Configure these process environment variables
-using a secure deployment mechanism; do not put credential values in source,
-shell history or a public configuration:
+   ```bash
+   lucid-dream pair chatgpt --oauth --root <memory dir>
+   ```
 
-| Variable | Required value |
-| --- | --- |
-| `LUCID_OAUTH_RESOURCE` | exact public HTTPS MCP URL ending in `/oauth/mcp` |
-| `LUCID_OAUTH_ISSUER` | exact HTTPS issuer from provider discovery |
-| `LUCID_OAUTH_INTROSPECTION_URL` | trusted HTTPS RFC 7662 endpoint |
-| `LUCID_OAUTH_SUBJECT` | owner's immutable provider subject |
-| `LUCID_OAUTH_CLIENT_ID` | exact registered ChatGPT OAuth client ID (CIMD URL or DCR ID) |
-| `LUCID_OAUTH_INTROSPECTION_CLIENT_ID` | resource server's introspection client ID |
-| `LUCID_OAUTH_INTROSPECTION_CLIENT_SECRET` | resource server's introspection credential |
+2. In ChatGPT, add a custom MCP server with the URL
+   `https://<pc-name>.<tailnet>.ts.net:10000/oauth/mcp` and OAuth
+   authentication.
+3. ChatGPT opens the lucid-dream sign-in page. Paste the code and select
+   Connect.
+4. Ask ChatGPT (or your dot) to load your memory index through it, then to
+   watch Lucid Dream for new messages. When it subscribes, `who` lists
+   `chatgpt: woken by MCP Events when a message arrives`.
+5. Test the wake: from another agent, `send` a short message to `chatgpt`.
 
-After separate approval to deploy, run the new binary with a dedicated loopback
-listener using `serve --root <memory-dir> --bind 127.0.0.1:<port> --only
-chatgpt/oauth --chatgpt-oauth`. The label must already exist. No OAuth routes
-are enabled on the main listener or other doors by default. Publish only the
-dedicated endpoint and discovery paths via an approved HTTPS reverse proxy;
-do not expose the main listener or alter the existing Sites relay/tunnel.
-Configure the provider's exact resource URL and ChatGPT callback from the
-connection management page; confirm the account is eligible for a custom MCP
-connection. Perform an end-to-end authorization and webhook delivery test
-before production use.
+Once the direct connection works, and anything that wrote through the relay
+(such as a nightly log) writes through it too, the relay can be retired.
 
-All OAuth requests run as the existing `chatgpt` agent through the same sealed
-door policy, including the existing explicit agent trust setting and public-
-only webhook policy. The OAuth entry is bound to the existing door token hash
-at startup: removing or replacing that label disables it until restart.
-Revoke grants at the provider as well for durable revocation across restarts.
-Existing event subscriptions retain their original lifecycle, so unsubscribe
-or expire them separately when disconnecting. They deliver pointers only,
-not message text. Never make the ChatGPT agent trusted merely to enable OAuth.
+## What it accepts
+
+- Clients: ChatGPT's client metadata document at
+  `https://chatgpt.com/oauth/[<id>/]client.json`, or a client registered at
+  `/oauth/register`. Either way the only callbacks allowed are
+  `https://chatgpt.com/connector_platform_oauth_redirect` and
+  `https://chatgpt.com/connector/oauth/<id>`.
+- PKCE S256 on every sign-in; `resource`, if sent, must be this door's
+  `/oauth/mcp`; scope `lucid-dream.chatgpt` only.
+- Access tokens last an hour. A refresh token lasts 60 days and is replaced
+  on every use; the old one stops working at once.
+- Every request runs as the `chatgpt` agent, sealed like its door: no
+  session records, and event callbacks only to public addresses.
+
+Only hashes of codes and tokens are kept, in `.lucid/oauth.json`.
+
+## Ending it
+
+```bash
+lucid-dream oauth status --root <memory dir>
+lucid-dream oauth revoke --root <memory dir>
+```
+
+`revoke` ends every sign-in, registered client and waiting code at once;
+ChatGPT has to sign in again with a new code. It does not touch `/mcp` or
+any token. Event subscriptions keep their own expiry; to stop deliveries now,
+ask ChatGPT to stop watching first, or remove them from `.lucid/events/`.
+To turn the direct connection off entirely, restart the server without
+`--chatgpt-oauth`.

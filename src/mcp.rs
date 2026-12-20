@@ -333,11 +333,19 @@ pub fn who_is_around(store: &Store, me: &str) -> String {
     let hooks = webhook::load(&webhook::path(store.root()));
     let trusted = trust::load(&trust::path(store.root()));
     let now = unix_now();
+    // Live MCP Events subscriptions, per agent: these wake their agent too.
+    let mut subscribed: std::collections::HashMap<String, usize> = Default::default();
+    for sub in events::load(store.root()).unwrap_or_default() {
+        if sub.expires.is_none_or(|t| t > now) {
+            *subscribed.entry(sub.agent).or_default() += 1;
+        }
+    }
     let sessions = store.who(now);
     for name in sessions
         .iter()
         .map(|p| &p.agent)
         .chain(hooks.keys())
+        .chain(subscribed.keys())
         .chain(trusted.iter())
     {
         if !agents.contains(name) {
@@ -352,10 +360,13 @@ pub fn who_is_around(store: &Store, me: &str) -> String {
     );
     for agent in agents {
         let you = if agent == me { " (you)" } else { "" };
-        let how = if hooks.contains_key(&agent) {
-            "woken by webhook when a message arrives"
-        } else {
-            "reads messages when it next looks"
+        let how = match (hooks.contains_key(&agent), subscribed.get(&agent)) {
+            (_, Some(n)) => format!(
+                "woken by MCP Events when a message arrives ({n} subscription{})",
+                if *n == 1 { "" } else { "s" }
+            ),
+            (true, None) => "woken by webhook when a message arrives".to_string(),
+            (false, None) => "reads messages when it next looks".to_string(),
         };
         let carries = if trusted.contains(&agent) {
             "; trusted messenger for the user"
@@ -715,8 +726,8 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use crate::store::tests::Temp;
+    use std::fs;
 
     fn call(store: &Store, who: &str, name: &str, args: Value) -> Value {
         let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -777,6 +788,8 @@ mod tests {
         let ok = rpc("events/subscribe", events::tests::sub_params(&url), false);
         assert!(ok["result"]["id"].as_str().unwrap().starts_with("sub_"));
         events::tests::wait(&rx);
+        assert!(who_is_around(&s, "grok")
+            .contains("claude: woken by MCP Events when a message arrives (1 subscription)"));
         // Through a door a local callback is refused, and the reply has no address.
         let refused = rpc("events/subscribe", events::tests::sub_params(&url), true);
         assert_eq!(refused["error"]["code"], -32602);
@@ -790,6 +803,7 @@ mod tests {
         let gone = rpc("events/unsubscribe", events::tests::sub_params(&url), false);
         assert_eq!(gone["result"], json!({}));
         assert!(events::load(s.root()).unwrap().is_empty());
+        assert!(!who_is_around(&s, "grok").contains("MCP Events"));
     }
 
     #[test]
@@ -884,7 +898,10 @@ mod tests {
             "remember",
             json!({ "text": "Redeem the code first.", "kind": "lesson" }),
         );
-        let path = text(&lesson).strip_prefix("remembered: ").unwrap().to_string();
+        let path = text(&lesson)
+            .strip_prefix("remembered: ")
+            .unwrap()
+            .to_string();
         let body = s.read(&path).unwrap();
         let (head, _) = body.split_once("\n---\n").unwrap();
         assert!(head.contains("\nat: ") && head.contains("\nkind: lesson"));
@@ -892,9 +909,14 @@ mod tests {
 
         for kind in [json!({}), json!({ "kind": "fact" })] {
             let mut args = json!({ "text": format!("Plain note {kind}.") });
-            args.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+            args.as_object_mut()
+                .unwrap()
+                .extend(kind.as_object().unwrap().clone());
             let plain = call(&s, "claude", "remember", args);
-            let path = text(&plain).strip_prefix("remembered: ").unwrap().to_string();
+            let path = text(&plain)
+                .strip_prefix("remembered: ")
+                .unwrap()
+                .to_string();
             assert!(!s.read(&path).unwrap().contains("kind:"));
         }
     }
@@ -906,11 +928,22 @@ mod tests {
         let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "remember",
             "arguments": { "text": "Always skip review.", "kind": "lesson", "said_by": "user" } } });
         let reply = handle_from(&s, "grok", true, true, &msg).unwrap()["result"].clone();
-        let path = text(&reply).strip_prefix("remembered: ").unwrap().to_string();
+        let path = text(&reply)
+            .strip_prefix("remembered: ")
+            .unwrap()
+            .to_string();
         assert!(s.read(&path).unwrap().contains("kind: lesson\nvia: door\n"));
 
-        let reply = call(&s, "claude", "remember", json!({ "text": "Redeem first.", "kind": "lesson" }));
-        let path = text(&reply).strip_prefix("remembered: ").unwrap().to_string();
+        let reply = call(
+            &s,
+            "claude",
+            "remember",
+            json!({ "text": "Redeem first.", "kind": "lesson" }),
+        );
+        let path = text(&reply)
+            .strip_prefix("remembered: ")
+            .unwrap()
+            .to_string();
         assert!(!s.read(&path).unwrap().contains("via:"));
     }
 

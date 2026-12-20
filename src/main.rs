@@ -53,6 +53,9 @@ On the machine that holds the memory:
   lucid-dream pair <agent> [--label L] [--minutes N] --root <dir>
                                                 print a one-time code the agent exchanges for
                                                 its own token at /pair, so you never copy one
+  lucid-dream pair chatgpt --oauth --root <dir> print a one-time code for the sign-in page
+                                                of a direct ChatGPT connection
+  lucid-dream oauth status|revoke --root <dir>  show or end ChatGPT's OAuth sign-ins
   lucid-dream brief grok|chatgpt --root <dir> [--host NAME]
                                                 print a block to paste into that agent: its
                                                 address and a fresh pairing code, no token
@@ -73,8 +76,9 @@ On the machine that holds the memory:
                                                 disk folder); restore with git clone
   lucid-dream serve --root <dir> --bind ADDR --only <agent>/<label>
                                                 a door by itself: accepts that one token only
-  lucid-dream serve --root <dir> --bind 127.0.0.1:PORT --only chatgpt/L --chatgpt-oauth
-                                                optional /oauth/mcp on a ChatGPT door
+  lucid-dream serve ... --chatgpt-oauth https://<host>:<port>/oauth/mcp
+                                                let ChatGPT sign in on its door and use
+                                                /oauth/mcp; /mcp keeps its bearer token
   lucid-dream serve --root <dir> --stdio [--as <agent>]
   lucid-dream dream --root <dir> [--dry-run] [--backup-to <folder>]
                                                 consolidate the inbox and commit
@@ -192,6 +196,7 @@ fn main() -> ExitCode {
         "quickstart" => cmd_quickstart(raw),
         "token" => cmd_token(raw),
         "pair" => cmd_pair(raw),
+        "oauth" => cmd_oauth(raw),
         "brief" => cmd_brief(raw),
         "serve" => cmd_serve(raw),
         "dream" => cmd_dream(raw),
@@ -413,13 +418,29 @@ fn cmd_token(raw: Vec<String>) -> Result<(), String> {
 
 /// Make a one-time code that an agent exchanges for its own token.
 fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
-    let args = Args::parse(raw, &["--root", "--label", "--minutes"], &[])?;
+    let args = Args::parse(raw, &["--root", "--label", "--minutes"], &["--oauth"])?;
     let store = args.store()?;
     let [agent] = args.words.as_slice() else {
         return Err(
             "usage: lucid-dream pair <agent> [--label L] [--minutes N] --root <dir>".into(),
         );
     };
+    if args.switches.contains("--oauth") {
+        if agent != oauth::AGENT || args.option("--label").is_some() {
+            return Err("--oauth makes a sign-in code for chatgpt only, without --label".into());
+        }
+        let minutes = match args.option("--minutes") {
+            Some(m) => m.parse::<i64>().map_err(|_| "bad --minutes".to_string())?,
+            None => 10,
+        };
+        let code = pair::create(store.root(), agent, pair::LOGIN_LABEL, minutes)?;
+        eprintln!(
+            "sign-in code for ChatGPT's direct connection (works once, for {minutes} minutes; \
+             paste it on the lucid-dream sign-in page ChatGPT opens):"
+        );
+        println!("{code}");
+        return Ok(());
+    }
     let label = args
         .option("--label")
         .unwrap_or_else(|| tokens::DEFAULT_LABEL.to_string());
@@ -437,6 +458,20 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
         "The agent gets its token with a GET of <its address>/pair/{code}, or a POST of \
          {{\"code\": \"{code}\"}} to <its address>/pair."
     );
+    Ok(())
+}
+
+fn cmd_oauth(raw: Vec<String>) -> Result<(), String> {
+    let args = Args::parse(raw, &["--root"], &[])?;
+    let store = args.store()?;
+    match args.words.as_slice() {
+        [w] if w == "status" => println!("{}", oauth::status(store.root())),
+        [w] if w == "revoke" => {
+            oauth::revoke(store.root())?;
+            println!("every ChatGPT OAuth sign-in has ended; /mcp and its tokens are untouched");
+        }
+        _ => return Err("usage: lucid-dream oauth status|revoke --root <dir>".into()),
+    }
     Ok(())
 }
 
@@ -491,14 +526,12 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             "--dream-with",
             "--dream-model",
             "--backup-to",
+            "--chatgpt-oauth",
         ],
-        &["--stdio", "--auto-upgrade", "--chatgpt-oauth"],
+        &["--stdio", "--auto-upgrade"],
     )?;
     let store = args.store()?;
     if args.switches.contains("--stdio") {
-        if args.switches.contains("--chatgpt-oauth") {
-            return Err("--chatgpt-oauth is HTTP only".into());
-        }
         let who = args
             .option("--as")
             .unwrap_or_else(|| http::LOCAL.to_string());
@@ -522,22 +555,23 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             None => (only, tokens::DEFAULT_LABEL.to_string()),
         });
     let tokens = tokens::path(store.root());
-    let oauth = if args.switches.contains("--chatgpt-oauth") {
-        let Some((agent, label)) = &only else {
-            return Err("--chatgpt-oauth requires --only chatgpt/<label>".into());
-        };
-        if agent != "chatgpt" || !addr.ip().is_loopback() {
-            return Err("--chatgpt-oauth requires a loopback ChatGPT door".into());
-        }
-        let loaded = Tokens::load(&tokens).map_err(|_| "cannot load door tokens")?;
-        let gate = loaded
-            .fingerprint(agent, label)
-            .ok_or("OAuth door has no token")?;
-        Some(oauth::Config::from_env(gate.to_string())?)
-    } else {
-        None
-    };
     let root = store.root().to_path_buf();
+    // `--chatgpt-oauth <public /oauth/mcp address>`: ChatGPT may sign in on
+    // its door. Only a loopback ChatGPT door, the one a tunnel points at.
+    let oauth_at = args
+        .option("--chatgpt-oauth")
+        .or_else(|| env("LUCID_OAUTH_RESOURCE"));
+    if let Some(at) = &oauth_at {
+        oauth::Config::new(at)?;
+    }
+    let oauth_for = |addr: &SocketAddr, only: &Option<(String, String)>| {
+        let door = only.as_ref().is_some_and(|(a, _)| a == oauth::AGENT);
+        match &oauth_at {
+            Some(at) if door && addr.ip().is_loopback() => oauth::Config::new(at).ok(),
+            _ => None,
+        }
+    };
+    let main_oauth = oauth_for(&addr, &only);
     let mut listeners = vec![(
         addr,
         http::App {
@@ -545,23 +579,32 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             tokens: tokens.clone(),
             loopback: addr.ip().is_loopback(),
             only,
-            oauth,
+            oauth: main_oauth,
         },
     )];
     // `--doors grok=7882,chatgpt=7883`: a door per cloud client, in this same
     // process, each on its own loopback port for a tunnel to point at.
     for (agent, label, port) in doors(&args.option("--doors").unwrap_or_default())? {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let only = Some((agent, label));
+        let oauth = oauth_for(&addr, &only);
         listeners.push((
             addr,
             http::App {
                 store: Store::open(&root).map_err(|e| e.to_string())?,
                 tokens: tokens.clone(),
                 loopback: true,
-                only: Some((agent, label)),
-                oauth: None,
+                only,
+                oauth,
             },
         ));
+    }
+    if oauth_at.is_some() && listeners.iter().all(|(_, app)| app.oauth.is_none()) {
+        return Err(
+            "--chatgpt-oauth needs a loopback ChatGPT door: --doors chatgpt=PORT \
+                    or --only chatgpt/<label>"
+                .into(),
+        );
     }
     // `--dream-with "codex exec ..."`: the agent for every dream this server
     // starts, by timer or by an agent's request.

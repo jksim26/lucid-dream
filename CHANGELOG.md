@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.24.0 (2026-12-20)
+
+- A direct ChatGPT connection: `serve --chatgpt-oauth https://<host>:<port>/oauth/mcp`
+  lets ChatGPT's "Add custom MCP server" sign in on the ChatGPT door with
+  OAuth, then speak MCP at `/oauth/mcp` as the sealed `chatgpt` agent,
+  MCP Events included. lucid-dream is its own authorization server for one
+  owner: the sign-in page asks for a one-time code from
+  `lucid-dream pair chatgpt --oauth`. ChatGPT registers by its client
+  metadata document on chatgpt.com or by dynamic registration, limited to
+  chatgpt.com callbacks; PKCE S256 is required; `iss` comes back on every
+  authorization response; access tokens last an hour and refresh tokens
+  change on every use. Only hashes are stored, in `.lucid/oauth.json`.
+  `lucid-dream oauth status|revoke` shows or ends the sign-ins. The bearer
+  `/mcp` route, which the Sites relay uses, is unchanged, and the two
+  credentials never open each other's route. Built on Codex's resource
+  endpoint, without its external authorization server.
+- `who` names agents woken by MCP Events subscriptions, and how many.
+
 ## 0.23.0 (2026-12-18)
 
 - MCP Events: `events/list`, `events/subscribe` and `events/unsubscribe`, with

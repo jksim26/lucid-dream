@@ -453,7 +453,10 @@ impl Index {
         }
         let flag = |field: Field, value: u64| -> (Occur, Box<dyn Query>) {
             let term = Term::from_field_u64(field, value);
-            (Occur::Must, Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            )
         };
         let mut all: Vec<(Occur, Box<dyn Query>)> =
             vec![(Occur::Must, Box::new(BooleanQuery::new(any)))];
@@ -465,7 +468,10 @@ impl Index {
         }
         if let Some(folder) = scope.folder {
             let term = Term::from_field_text(f.folder, folder);
-            all.push((Occur::Must, Box::new(TermQuery::new(term, IndexRecordOption::Basic))));
+            all.push((
+                Occur::Must,
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            ));
         }
         let query = BooleanQuery::new(all);
         let searcher = self.reader.searcher();
@@ -475,7 +481,11 @@ impl Index {
         let mut found = Vec::with_capacity(top.len());
         for (score, address) in top {
             let doc: TantivyDocument = searcher.doc(address).map_err(|e| e.to_string())?;
-            let text = |field| doc.get_first(field).and_then(|v| v.as_str()).map(String::from);
+            let text = |field| {
+                doc.get_first(field)
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            };
             let (Some(path), Some(text)) = (text(f.path), text(f.text)) else {
                 continue;
             };
