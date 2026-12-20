@@ -924,6 +924,64 @@ mod tests {
     }
 
     #[test]
+    fn another_door_can_share_its_address_with_chatgpt_sign_in() {
+        use crate::oauth::tests::RESOURCE;
+        let t = Temp::new();
+        let phone = Tokens::add(&tokens::path(&t.0), "claude", "phone").unwrap();
+        let mut a = app(&t, true, Some(("claude", "phone")));
+        a.oauth = Some(oauth::Config::new(RESOURCE).unwrap());
+        let r = router(a);
+        // ChatGPT's probe finds the sign-in.
+        let probe = call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &[("origin", "https://chatgpt.com")],
+            rpc_body("initialize", serde_json::json!({})),
+        );
+        assert_eq!(probe.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(
+                &r,
+                "GET",
+                "/.well-known/oauth-authorization-server",
+                &[],
+                "".into()
+            )
+            .status,
+            StatusCode::OK
+        );
+        // The door's own token still opens /mcp, and is no OAuth token.
+        let auth = format!("Bearer {phone}");
+        let h = [
+            ("authorization", auth.as_str()),
+            ("content-type", "application/json"),
+        ];
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/mcp",
+                &h,
+                rpc_body("tools/list", serde_json::json!({}))
+            )
+            .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/oauth/mcp",
+                &h,
+                rpc_body("tools/list", serde_json::json!({}))
+            )
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
     fn without_tokens_only_loopback_is_let_in() {
         let t = Temp::new();
         assert_eq!(
