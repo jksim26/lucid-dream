@@ -42,11 +42,12 @@ shows the sign-in endpoints.
    lucid-dream pair chatgpt --oauth --root <memory dir>
    ```
 
-2. In ChatGPT, add a custom MCP server with the URL
-   `https://<pc-name>.<tailnet>.ts.net:10000/oauth/mcp` and OAuth
-   authentication.
+2. In ChatGPT, add a custom MCP server with OAuth authentication and the
+   URL you gave `--chatgpt-oauth`, character for character (no trailing
+   slash, no `:443`): sign-in refuses any other spelling.
 3. ChatGPT opens the lucid-dream sign-in page. Paste the code and select
-   Connect.
+   Connect. Only ever paste a code into a page you opened this way: never
+   into a link someone sent you.
 4. Ask ChatGPT (or your dot) to load your memory index through it, then to
    watch Lucid Dream for new messages. When it subscribes, `who` lists
    `chatgpt: woken by MCP Events when a message arrives`.
@@ -69,7 +70,9 @@ Once the direct connection works, and anything that wrote through the relay
 - Every request runs as the `chatgpt` agent, sealed like its door: no
   session records, and event callbacks only to public addresses.
 
-Only hashes of codes and tokens are kept, in `.lucid/oauth.json`.
+Only hashes of codes and tokens are kept, in `.lucid/oauth.json`. Nothing
+about clients is stored: a registered client's id carries its own
+callbacks, so registrations cannot crowd ChatGPT's client out.
 
 ## Ending it
 
@@ -78,7 +81,7 @@ lucid-dream oauth status --root <memory dir>
 lucid-dream oauth revoke --root <memory dir>
 ```
 
-`revoke` ends every sign-in, registered client and waiting code at once;
+`revoke` ends every sign-in and waiting code at once;
 ChatGPT has to sign in again with a new code. It does not touch `/mcp` or
 any token. Event subscriptions keep their own expiry; to stop deliveries now,
 ask ChatGPT to stop watching first, or remove them from `.lucid/events/`.

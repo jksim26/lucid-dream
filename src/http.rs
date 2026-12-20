@@ -150,8 +150,8 @@ async fn server_metadata(State(app): State<Arc<App>>) -> Response {
     Json(oauth_config(&app).server_metadata()).into_response()
 }
 
-async fn post_register(State(app): State<Arc<App>>, body: Bytes) -> Response {
-    match oauth::register(app.store.root(), &body) {
+async fn post_register(body: Bytes) -> Response {
+    match oauth::register(&body) {
         Ok(client) => no_store_json(StatusCode::CREATED, client),
         Err(error) => no_store_json(StatusCode::BAD_REQUEST, error),
     }
@@ -194,7 +194,7 @@ fn redirect(to: String) -> Response {
 /// The sign-in page, or why there is none.
 fn authorize(app: &App, params: &[(String, String)]) -> Result<oauth::Request, Box<Response>> {
     let config = oauth_config(app);
-    oauth::check_request(config, app.store.root(), params).map_err(|refused| {
+    oauth::check_request(config, params).map_err(|refused| {
         Box::new(match refused {
             oauth::Refusal::There(error, request) => {
                 redirect(oauth::back(config, &request, &[("error", &error)]))

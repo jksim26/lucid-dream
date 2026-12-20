@@ -334,7 +334,7 @@ pub fn who_is_around(store: &Store, me: &str) -> String {
     let trusted = trust::load(&trust::path(store.root()));
     let now = unix_now();
     // Live MCP Events subscriptions, per agent: these wake their agent too.
-    let mut subscribed: std::collections::HashMap<String, usize> = Default::default();
+    let mut subscribed: std::collections::BTreeMap<String, usize> = Default::default();
     for sub in events::load(store.root()).unwrap_or_default() {
         if sub.expires.is_none_or(|t| t > now) {
             *subscribed.entry(sub.agent).or_default() += 1;

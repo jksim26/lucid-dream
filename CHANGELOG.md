@@ -11,7 +11,10 @@
   metadata document on chatgpt.com or by dynamic registration, limited to
   chatgpt.com callbacks; PKCE S256 is required; `iss` comes back on every
   authorization response; access tokens last an hour and refresh tokens
-  change on every use. Only hashes are stored, in `.lucid/oauth.json`.
+  change on every use. Only hashes are stored, in `.lucid/oauth.json`,
+  behind a file lock shared with `oauth revoke`; client registration stores
+  nothing; ChatGPT's client document is fetched at most every 2 seconds and
+  kept 5 minutes.
   `lucid-dream oauth status|revoke` shows or ends the sign-ins. The bearer
   `/mcp` route, which the Sites relay uses, is unchanged, and the two
   credentials never open each other's route. Built on Codex's resource

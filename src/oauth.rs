@@ -10,7 +10,9 @@
 //! access token and a refresh token that changes on every use. Every request
 //! to `/oauth/mcp` then runs as the `chatgpt` agent, sealed like its door.
 //!
-//! Only hashes of codes and tokens are kept, in `.lucid/oauth.json`.
+//! Only hashes of codes and tokens are kept, in `.lucid/oauth.json`, and
+//! nothing about clients: a registered client's id carries its own
+//! callbacks, so registering cannot crowd anyone out.
 //! `lucid-dream oauth revoke` ends every grant at once.
 
 use std::fs;
@@ -41,7 +43,6 @@ pub const AGENT: &str = "chatgpt";
 const CODE_SECS: i64 = 5 * 60;
 const ACCESS_SECS: i64 = 60 * 60;
 const REFRESH_SECS: i64 = 60 * 24 * 60 * 60;
-const MAX_CLIENTS: usize = 8;
 const MAX_GRANTS: usize = 8;
 /// The only host ChatGPT's client documents and callbacks live on.
 const CHATGPT: &str = "chatgpt.com";
@@ -187,7 +188,7 @@ fn load(root: &Path) -> Value {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    for key in ["clients", "codes", "grants"] {
+    for key in ["codes", "grants"] {
         if !state[key].is_array() {
             state[key] = json!([]);
         }
@@ -197,7 +198,8 @@ fn load(root: &Path) -> Value {
 
 fn save(root: &Path, state: &Value) -> Result<(), String> {
     let path = state_path(root);
-    let tmp = path.with_extension("json.tmp");
+    // Each writer its own temp file: the server and a command may overlap.
+    let tmp = path.with_extension(format!("json.{}.tmp", random("")));
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     fs::create_dir_all(path.parent().expect("in .lucid")).map_err(io)?;
     let _ = fs::remove_file(&tmp);
@@ -215,6 +217,18 @@ fn save(root: &Path, state: &Value) -> Result<(), String> {
 /// and grants are dropped on the way.
 fn with_state<T>(root: &Path, change: impl FnOnce(&mut Value) -> T) -> Result<T, String> {
     let _gate = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // And one process at a time: `oauth revoke` runs beside the server, and a
+    // refresh writing back what it read must never undo it.
+    let lock_path = root.join(".lucid").join("oauth.lock");
+    fs::create_dir_all(lock_path.parent().expect("in .lucid")).map_err(|e| e.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    lock.lock()
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let mut state = load(root);
     let now = unix_now();
     retain(&mut state["codes"], |v| {
@@ -317,6 +331,39 @@ fn document_redirects(client_id: &str, doc: &Value) -> Result<Vec<String>, Strin
     Ok(redirects)
 }
 
+/// Fetched client documents, kept a few minutes: (client id, fetched at,
+/// redirects).
+type Fetched = (String, i64, Vec<String>);
+static DOCUMENTS: Mutex<Vec<Fetched>> = Mutex::new(Vec::new());
+/// When chatgpt.com was last asked: at most once every two seconds, so the
+/// sign-in page cannot be used to flood it from this machine.
+static LAST_FETCH: Mutex<i64> = Mutex::new(0);
+const DOCUMENT_SECS: i64 = 5 * 60;
+
+fn document_for(client_id: &str) -> Result<Vec<String>, String> {
+    let now = unix_now();
+    {
+        let mut cache = DOCUMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(_, at, _)| now - at < DOCUMENT_SECS);
+        if let Some((_, _, redirects)) = cache.iter().find(|(id, _, _)| id == client_id) {
+            return Ok(redirects.clone());
+        }
+    }
+    {
+        let mut last = LAST_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+        if now - *last < 2 {
+            return Err("too many sign-in attempts; wait a few seconds and try again".into());
+        }
+        *last = now;
+    }
+    let redirects = document_redirects(client_id, &fetch_document(client_id)?)?;
+    let mut cache = DOCUMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(id, _, _)| id != client_id);
+    cache.truncate(7);
+    cache.push((client_id.to_string(), now, redirects.clone()));
+    Ok(redirects)
+}
+
 fn fetch_document(client_id: &str) -> Result<Value, String> {
     fn refused<E>(_: E) -> String {
         "cannot fetch the client metadata document".to_string()
@@ -341,27 +388,33 @@ fn fetch_document(client_id: &str) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|_| "the client metadata document is not JSON".into())
 }
 
+/// A registered client's id: its callbacks, encoded. Nothing is stored, so
+/// registrations cannot push ChatGPT's own client out; a made-up id gains
+/// nothing, since only chatgpt.com callbacks are ever accepted.
+fn registered_id(redirects: &[String]) -> String {
+    format!("ldc_{}", URL_SAFE_NO_PAD.encode(redirects.join(" ")))
+}
+
+fn registered_redirects(client_id: &str) -> Option<Vec<String>> {
+    let encoded = client_id.strip_prefix("ldc_")?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let redirects: Vec<String> = String::from_utf8(bytes)
+        .ok()?
+        .split(' ')
+        .map(str::to_string)
+        .collect();
+    redirects
+        .iter()
+        .all(|u| allowed_redirect(u))
+        .then_some(redirects)
+}
+
 /// Where `client_id` may be sent back to.
-fn redirects_for(root: &Path, client_id: &str) -> Result<Vec<String>, String> {
+fn redirects_for(client_id: &str) -> Result<Vec<String>, String> {
     if metadata_document_id(client_id) {
-        return document_redirects(client_id, &fetch_document(client_id)?);
+        return document_for(client_id);
     }
-    let state = load(root);
-    state["clients"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| c["id"].as_str() == Some(client_id))
-        .map(|c| {
-            c["redirect_uris"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .ok_or_else(|| "unknown client".to_string())
+    registered_redirects(client_id).ok_or_else(|| "unknown client".to_string())
 }
 
 /// RFC 6749 error body.
@@ -370,7 +423,7 @@ fn oauth_error(code: &str, description: &str) -> Value {
 }
 
 /// Dynamic client registration (RFC 7591), for chatgpt.com callbacks only.
-pub fn register(root: &Path, body: &[u8]) -> Result<Value, Value> {
+pub fn register(body: &[u8]) -> Result<Value, Value> {
     let asked: Value = serde_json::from_slice(body)
         .map_err(|_| oauth_error("invalid_client_metadata", "the body is not JSON"))?;
     let redirects: Vec<String> = asked["redirect_uris"]
@@ -394,21 +447,9 @@ pub fn register(root: &Path, body: &[u8]) -> Result<Value, Value> {
             ))
         }
     }
-    let id = random("ldc_");
-    let now = unix_now();
-    with_state(root, |state| {
-        state["clients"]
-            .as_array_mut()
-            .expect("a list")
-            .push(json!({
-                "id": id, "redirect_uris": redirects, "created": now,
-            }));
-        cap(&mut state["clients"], MAX_CLIENTS, "created");
-    })
-    .map_err(|_| oauth_error("server_error", "cannot save the client"))?;
     Ok(json!({
-        "client_id": id,
-        "client_id_issued_at": now,
+        "client_id": registered_id(&redirects),
+        "client_id_issued_at": unix_now(),
         "redirect_uris": redirects,
         "token_endpoint_auth_method": "none",
         "grant_types": ["authorization_code", "refresh_token"],
@@ -499,12 +540,8 @@ pub fn check(
 }
 
 /// Check a request for real, fetching a client's metadata document if needed.
-pub fn check_request(
-    config: &Config,
-    root: &Path,
-    params: &[(String, String)],
-) -> Result<Request, Refusal> {
-    check(config, params, |client| redirects_for(root, client))
+pub fn check_request(config: &Config, params: &[(String, String)]) -> Result<Request, Refusal> {
+    check(config, params, redirects_for)
 }
 
 /// Where to send the browser back to, with `iss` always set (RFC 9207).
@@ -575,6 +612,8 @@ button{{font:inherit;margin-top:1rem;padding:.5rem 1.25rem}}code{{background:#f2
 .problem{{color:#a00}}</style></head><body>\
 <h1>Connect ChatGPT to lucid-dream</h1>\
 <p>ChatGPT asks to read and write your shared memory as the <code>chatgpt</code> agent.</p>\
+<p><strong>Only continue if you just pressed Connect in your own ChatGPT.</strong> \
+If someone sent you this link, close it.</p>\
 <p>On the computer that holds your memory, run <code>lucid-dream pair chatgpt --oauth</code> \
 and paste the code it prints. A code works once.</p>{problem}\
 <form method=\"post\" action=\"{AUTHORIZE_PATH}\">{hidden}\
@@ -719,11 +758,9 @@ pub fn status(root: &Path) -> String {
                 .count()
         })
     };
-    let clients = state["clients"].as_array().map_or(0, Vec::len);
     format!(
-        "OAuth for chatgpt: {} signed-in grant(s), {} registered client(s), {} code(s) waiting",
+        "OAuth for chatgpt: {} signed-in grant(s), {} code(s) waiting",
         count("grants", "refresh_expires"),
-        clients,
         count("codes", "expires")
     )
 }
@@ -731,7 +768,7 @@ pub fn status(root: &Path) -> String {
 /// `lucid-dream oauth revoke`: every grant, client and code ends now.
 pub fn revoke(root: &Path) -> Result<(), String> {
     with_state(root, |state| {
-        *state = json!({ "clients": [], "codes": [], "grants": [] });
+        *state = json!({ "codes": [], "grants": [] });
     })
 }
 
@@ -770,15 +807,12 @@ pub mod tests {
     /// Register by DCR and sign in: the tokens ChatGPT would hold.
     pub fn sign_in(root: &Path) -> (String, Value) {
         let config = Config::new(RESOURCE).unwrap();
-        let client = register(
-            root,
-            json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes(),
-        )
-        .unwrap()["client_id"]
+        let client = register(json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes()).unwrap()
+            ["client_id"]
             .as_str()
             .unwrap()
             .to_string();
-        let request = check_request(&config, root, &authorize_params(&client)).unwrap();
+        let request = check_request(&config, &authorize_params(&client)).unwrap();
         let code = grant_code(root, &request).unwrap();
         let tokens = token(
             &config,
@@ -867,34 +901,38 @@ pub mod tests {
         let mut secret = doc.clone();
         secret["token_endpoint_auth_methods_supported"] = json!(["private_key_jwt"]);
         assert!(document_redirects(id, &secret).is_err());
-        assert!(register(
-            Path::new("/nonexistent"),
-            b"{\"redirect_uris\":[\"https://evil.test/cb\"]}"
-        )
-        .is_err());
+        assert!(register(b"{\"redirect_uris\":[\"https://evil.test/cb\"]}").is_err());
     }
 
     #[test]
     fn a_bad_client_is_refused_on_the_page_and_a_bad_request_at_the_redirect() {
-        let t = Temp::new();
         let config = Config::new(RESOURCE).unwrap();
         let mut params = authorize_params("unknown");
         assert!(matches!(
-            check_request(&config, &t.0, &params),
+            check_request(&config, &params),
             Err(Refusal::Here(_))
         ));
-        let client = register(
-            &t.0,
-            json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes(),
-        )
-        .unwrap()["client_id"]
+        // A made-up registered id cannot name a callback outside chatgpt.com.
+        let forged = registered_id(&["https://evil.test/cb".to_string()]);
+        assert!(matches!(
+            check_request(&config, &authorize_params(&forged)),
+            Err(Refusal::Here(_))
+        ));
+        // Registering stores nothing, so it can be repeated without limit.
+        let body = json!({"redirect_uris": [REDIRECT]}).to_string();
+        assert_eq!(
+            register(body.as_bytes()).unwrap()["client_id"],
+            register(body.as_bytes()).unwrap()["client_id"]
+        );
+        let client = register(json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes()).unwrap()
+            ["client_id"]
             .as_str()
             .unwrap()
             .to_string();
         params = authorize_params(&client);
         params[2].1 = "https://chatgpt.com/connector/oauth/other".into();
         assert!(matches!(
-            check_request(&config, &t.0, &params),
+            check_request(&config, &params),
             Err(Refusal::Here(_))
         ));
         for (i, value, error) in [
@@ -906,7 +944,7 @@ pub mod tests {
         ] {
             let mut p = authorize_params(&client);
             p[i].1 = value.into();
-            match check_request(&config, &t.0, &p) {
+            match check_request(&config, &p) {
                 Err(Refusal::There(e, r)) => {
                     assert_eq!(e, error);
                     let url = back(&config, &r, &[("error", &e)]);
@@ -919,7 +957,7 @@ pub mod tests {
         }
         let mut twice = authorize_params(&client);
         twice.push(("client_id".into(), client.clone()));
-        assert!(check_request(&config, &t.0, &twice).is_err());
+        assert!(check_request(&config, &twice).is_err());
     }
 
     #[test]
@@ -966,15 +1004,12 @@ pub mod tests {
     fn a_code_needs_its_verifier_client_and_redirect_and_is_spent_on_any_try() {
         let t = Temp::new();
         let config = Config::new(RESOURCE).unwrap();
-        let client = register(
-            &t.0,
-            json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes(),
-        )
-        .unwrap()["client_id"]
+        let client = register(json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes()).unwrap()
+            ["client_id"]
             .as_str()
             .unwrap()
             .to_string();
-        let request = check_request(&config, &t.0, &authorize_params(&client)).unwrap();
+        let request = check_request(&config, &authorize_params(&client)).unwrap();
         for (field, value) in [
             (
                 "code_verifier",
