@@ -13,6 +13,7 @@ mod import;
 mod index;
 mod init;
 mod mcp;
+mod oauth;
 mod pair;
 mod setup;
 mod store;
@@ -72,6 +73,8 @@ On the machine that holds the memory:
                                                 disk folder); restore with git clone
   lucid-dream serve --root <dir> --bind ADDR --only <agent>/<label>
                                                 a door by itself: accepts that one token only
+  lucid-dream serve --root <dir> --bind 127.0.0.1:PORT --only chatgpt/L --chatgpt-oauth
+                                                optional /oauth/mcp on a ChatGPT door
   lucid-dream serve --root <dir> --stdio [--as <agent>]
   lucid-dream dream --root <dir> [--dry-run] [--backup-to <folder>]
                                                 consolidate the inbox and commit
@@ -489,10 +492,13 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             "--dream-model",
             "--backup-to",
         ],
-        &["--stdio", "--auto-upgrade"],
+        &["--stdio", "--auto-upgrade", "--chatgpt-oauth"],
     )?;
     let store = args.store()?;
     if args.switches.contains("--stdio") {
+        if args.switches.contains("--chatgpt-oauth") {
+            return Err("--chatgpt-oauth is HTTP only".into());
+        }
         let who = args
             .option("--as")
             .unwrap_or_else(|| http::LOCAL.to_string());
@@ -516,6 +522,21 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             None => (only, tokens::DEFAULT_LABEL.to_string()),
         });
     let tokens = tokens::path(store.root());
+    let oauth = if args.switches.contains("--chatgpt-oauth") {
+        let Some((agent, label)) = &only else {
+            return Err("--chatgpt-oauth requires --only chatgpt/<label>".into());
+        };
+        if agent != "chatgpt" || !addr.ip().is_loopback() {
+            return Err("--chatgpt-oauth requires a loopback ChatGPT door".into());
+        }
+        let loaded = Tokens::load(&tokens).map_err(|_| "cannot load door tokens")?;
+        let gate = loaded
+            .fingerprint(agent, label)
+            .ok_or("OAuth door has no token")?;
+        Some(oauth::Config::from_env(gate.to_string())?)
+    } else {
+        None
+    };
     let root = store.root().to_path_buf();
     let mut listeners = vec![(
         addr,
@@ -524,6 +545,7 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             tokens: tokens.clone(),
             loopback: addr.ip().is_loopback(),
             only,
+            oauth,
         },
     )];
     // `--doors grok=7882,chatgpt=7883`: a door per cloud client, in this same
@@ -537,6 +559,7 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
                 tokens: tokens.clone(),
                 loopback: true,
                 only: Some((agent, label)),
+                oauth: None,
             },
         ));
     }

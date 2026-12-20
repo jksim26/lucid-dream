@@ -79,6 +79,14 @@ impl Tokens {
         self.entries().any(|entry| entry == (agent, label))
     }
 
+    /// Internal revocation binding for an OAuth-enabled door. Never serialized.
+    pub fn fingerprint(&self, agent: &str, label: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|e| e.agent == agent && e.label == label)
+            .map(|e| e.hash.as_str())
+    }
+
     /// The (agent, label) this token belongs to, if any.
     pub fn identify(&self, token: &str) -> Option<(&str, &str)> {
         let hash = sha256_hex(token.as_bytes());

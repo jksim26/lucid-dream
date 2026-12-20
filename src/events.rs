@@ -1340,6 +1340,51 @@ pub mod tests {
     }
 
     #[test]
+    fn oauth_event_delivery_selection_and_signature_without_network() {
+        let t = Temp::new();
+        let now = unix_now();
+        let mut target = sub(1);
+        target.agent = "chatgpt".into();
+        let mut expired = sub(2);
+        expired.agent = "chatgpt".into();
+        expired.expires = Some(now);
+        let other = sub(3);
+        save(&t.0, &[target.clone(), expired, other]).unwrap();
+        let selected = recipients(&t.0, "chatgpt", "claude", now);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, target.id);
+        assert!(!selected[0].local_ok);
+        let message_id = "messages/fixture.md";
+        let id = event_id(&target.id, message_id);
+        assert!(claim(&t.0, &id));
+        assert!(!claim(&t.0, &id));
+        let body = payload(&id, "chatgpt", message_id, "claude", &iso(now)).to_string();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["name"], EVENT);
+        let signature = sign(&secret_key(SECRET).unwrap(), &id, now, body.as_bytes());
+        let mut seen = std::collections::HashSet::new();
+        verify(
+            SECRET,
+            &id,
+            &now.to_string(),
+            &signature,
+            body.as_bytes(),
+            now,
+            &mut seen,
+        )
+        .unwrap();
+        assert!(verify(
+            SECRET,
+            &id,
+            &now.to_string(),
+            &signature,
+            body.as_bytes(),
+            now,
+            &mut seen
+        )
+        .is_err());
+    }
+
+    #[test]
     fn concurrent_changes_are_all_kept() {
         let t = Temp::new();
         let threads: Vec<_> = (0..16)

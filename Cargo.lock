@@ -857,6 +857,7 @@ dependencies = [
  "sha2",
  "tantivy",
  "tokio",
+ "tower",
  "ureq",
  "url",
 ]
