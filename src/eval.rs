@@ -29,9 +29,10 @@ pub fn run(store: &Store, questions: &str) -> Result<String, String> {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let (query, wanted) = line
-            .split_once('\t')
-            .ok_or(format!("line {}: query and paths must be separated by a tab", n + 1))?;
+        let (query, wanted) = line.split_once('\t').ok_or(format!(
+            "line {}: query and paths must be separated by a tab",
+            n + 1
+        ))?;
         let wanted: Vec<String> = wanted
             .split(',')
             .map(|p| p.trim().to_string())
@@ -76,7 +77,9 @@ pub fn run(store: &Store, questions: &str) -> Result<String, String> {
 /// The first distinct files a search returns, in order, as the gate would
 /// search: working memory, or everything when working memory has no answer.
 fn top_files(store: &Store, query: &str) -> Result<Vec<String>, String> {
-    let deep = !store.working_answers(query, false).map_err(|e| e.to_string())?;
+    let deep = !store
+        .working_answers(query, false)
+        .map_err(|e| e.to_string())?;
     let hits = store
         .search(query, "", 200, deep, false)
         .map_err(|e| e.to_string())?;

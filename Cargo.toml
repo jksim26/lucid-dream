@@ -1,6 +1,6 @@
 [package]
 name = "lucid-dream"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2021"
 description = "One shared memory that every agent reads and dream tidies"
 license = "MIT"
@@ -19,3 +19,6 @@ tantivy = { version = "0.27.0", default-features = false, features = ["mmap", "s
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 url = "2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

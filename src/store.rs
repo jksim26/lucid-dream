@@ -198,7 +198,8 @@ pub fn query_terms(query: &str) -> Vec<String> {
         if i % 2 == 1 {
             add(part);
         } else {
-            part.split(|c: char| c == ',' || c.is_whitespace()).for_each(&mut add);
+            part.split(|c: char| c == ',' || c.is_whitespace())
+                .for_each(&mut add);
         }
     }
     terms
@@ -871,7 +872,12 @@ impl Store {
                 f.hits.sort_by_key(|h| h.line);
                 f.hits.dedup_by_key(|h| h.line);
                 f.hits.truncate(limit);
-                (f.matched.iter().filter(|m| **m).count(), f.best, path, f.hits)
+                (
+                    f.matched.iter().filter(|m| **m).count(),
+                    f.best,
+                    path,
+                    f.hits,
+                )
             })
             .collect();
         ranked.sort_by(|a, b| {
@@ -879,7 +885,10 @@ impl Store {
                 .then(b.1.total_cmp(&a.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        Ok(ranked.into_iter().map(|(n, _, _, hits)| (n, hits)).collect())
+        Ok(ranked
+            .into_iter()
+            .map(|(n, _, _, hits)| (n, hits))
+            .collect())
     }
 }
 
@@ -1969,7 +1978,11 @@ pub mod tests {
         let s = t.store();
         fs::create_dir_all(t.0.join("wiki")).unwrap();
         fs::write(t.0.join("wiki/desk.md"), "# Desk\nWe trade at the open.\n").unwrap();
-        fs::write(t.0.join("wiki/prs.md"), "Merged PR #541 today.\nPR 54 too.\n").unwrap();
+        fs::write(
+            t.0.join("wiki/prs.md"),
+            "Merged PR #541 today.\nPR 54 too.\n",
+        )
+        .unwrap();
         // Stemming: only the index finds "trade" for "trading".
         let hits = s.search("trading", "", 10, false, false).unwrap();
         assert_eq!((hits[0].path.as_str(), hits[0].line), ("wiki/desk.md", 2));
@@ -1985,7 +1998,10 @@ pub mod tests {
         assert_eq!(hits[0].line, 1);
         // Changed and deleted files are followed.
         fs::write(t.0.join("wiki/desk.md"), "Nothing here now.\n").unwrap();
-        assert!(s.search("trading", "", 10, false, false).unwrap().is_empty());
+        assert!(s
+            .search("trading", "", 10, false, false)
+            .unwrap()
+            .is_empty());
         fs::remove_file(t.0.join("wiki/prs.md")).unwrap();
         assert!(s.search("#541", "", 10, false, false).unwrap().is_empty());
         assert!(t.0.join(".lucid/index/manifest.json").exists());
@@ -2015,7 +2031,11 @@ pub mod tests {
         let s = t.store();
         fs::create_dir_all(t.0.join("notes")).unwrap();
         fs::create_dir_all(t.0.join("logs/2026-11-12")).unwrap();
-        fs::write(t.0.join("notes/a.md"), "alpha beta\ngamma\n# H\nbeta again\n").unwrap();
+        fs::write(
+            t.0.join("notes/a.md"),
+            "alpha beta\ngamma\n# H\nbeta again\n",
+        )
+        .unwrap();
         fs::write(t.0.join("notes/b.md"), "beta only\n").unwrap();
         fs::write(t.0.join("logs/2026-11-12/c.md"), "alpha in a log\n").unwrap();
         let scan = Store::open(&t.0).unwrap().scanning();
@@ -2066,7 +2086,10 @@ pub mod tests {
 
     #[test]
     fn query_terms_split_on_spaces_commas_and_keep_quotes() {
-        assert_eq!(query_terms("Kronos Chronos, C2"), ["kronos", "chronos", "c2"]);
+        assert_eq!(
+            query_terms("Kronos Chronos, C2"),
+            ["kronos", "chronos", "c2"]
+        );
         assert_eq!(
             query_terms("\"pull request 541\" ship"),
             ["pull request 541", "ship"]

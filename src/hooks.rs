@@ -892,7 +892,10 @@ mod tests {
         assert!(told.len() <= START_BUDGET, "{}", told.len());
         assert!(told.contains("(the index is cut here;"));
         assert_eq!(told.matches("- Redeem first.").count(), 150);
-        assert!(told.find("# Lessons (lessons.md)").unwrap() < told.find("# This project's page").unwrap());
+        assert!(
+            told.find("# Lessons (lessons.md)").unwrap()
+                < told.find("# This project's page").unwrap()
+        );
         assert!(told.ends_with("Short page.\n"));
 
         // An index too long for the budget is cut on a line, and says so.

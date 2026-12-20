@@ -30,7 +30,9 @@ personal plan, with these limits (from OpenAI's pages above, read on
 - **Where to build:** on ChatGPT web or the desktop app.
 - **Quota:** building or editing the Site counts toward your Codex usage.
   Running it is counted separately.
-- **No wake-up:** ChatGPT reads its messages when you ask it to.
+- **No wake-up:** ChatGPT reads its messages when you ask it to. A
+  [direct connection](DIRECT-OAUTH.md) can be woken, where your plan offers
+  custom MCP servers.
 - **Updating the tools:** ask ChatGPT to change the Site, then publish it
   again; the plugin picks up the new tools after publishing.
 

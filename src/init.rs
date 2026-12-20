@@ -78,13 +78,17 @@ mod tests {
         assert!(git(&dir, &["check-ignore", ".lucid/tokens"]).is_ok());
 
         let fresh = fs::read_to_string(dir.join("lessons.md")).unwrap();
-        assert!(fresh.contains("## Rules\n\n<!-- none yet -->") && fresh.contains("## On probation"));
+        assert!(
+            fresh.contains("## Rules\n\n<!-- none yet -->") && fresh.contains("## On probation")
+        );
         assert!(crate::store::lesson_rules(&fresh).is_empty());
 
         fs::write(dir.join("MEMORY.md"), "mine\n").unwrap();
         fs::write(dir.join("lessons.md"), "# Lessons\n\n## Rules\n\n- Mine.\n").unwrap();
         run(&dir).unwrap();
-        assert!(fs::read_to_string(dir.join("lessons.md")).unwrap().contains("- Mine."));
+        assert!(fs::read_to_string(dir.join("lessons.md"))
+            .unwrap()
+            .contains("- Mine."));
         let store = Store::open(&dir).unwrap();
         assert_eq!(store.read("MEMORY.md").unwrap(), "mine\n");
         let files: Vec<String> = store

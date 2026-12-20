@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -16,9 +16,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::Value;
 
-use crate::mcp;
 use crate::store::Store;
 use crate::tokens::Tokens;
+use crate::{mcp, oauth};
 
 /// The voice of a caller on this machine when no tokens have been issued.
 pub const LOCAL: &str = "local";
@@ -31,6 +31,9 @@ pub struct App {
     /// and nothing else. Put a tunnel in front of a door, never in front of
     /// the main listener.
     pub only: Option<(String, String)>,
+    /// Sign-in for a direct ChatGPT connection: `/oauth/mcp` and the OAuth
+    /// endpoints, on the ChatGPT door only. `/mcp` keeps its bearer token.
+    pub oauth: Option<oauth::Config>,
 }
 
 /// Serve several listeners from one process: the main one and a door per
@@ -100,7 +103,7 @@ pub fn serve_all(listeners: Vec<(SocketAddr, App)>) -> Result<(), String> {
 }
 
 fn router(app: App) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/mcp", post(post_mcp).get(get_mcp))
         .route(
             "/mcp/{token}",
@@ -108,8 +111,189 @@ fn router(app: App) -> Router {
         )
         .route("/pair", post(post_pair))
         .route("/pair/{code}", get(get_pair))
-        .route("/health", get(|| async { "ok" }))
-        .with_state(Arc::new(app))
+        .route("/health", get(|| async { "ok" }));
+    if app.oauth.is_some() {
+        router = router
+            .route(
+                oauth::RESOURCE_PATH,
+                post(post_oauth_mcp).get(no_stream).delete(no_stream),
+            )
+            .route(oauth::RESOURCE_METADATA_PATH, get(resource_metadata))
+            .route(
+                &format!("{}{}", oauth::RESOURCE_METADATA_PATH, oauth::RESOURCE_PATH),
+                get(resource_metadata),
+            )
+            .route(oauth::SERVER_METADATA_PATH, get(server_metadata))
+            .route(oauth::REGISTER_PATH, post(post_register))
+            .route(
+                oauth::AUTHORIZE_PATH,
+                get(get_authorize).post(post_authorize),
+            )
+            .route(oauth::TOKEN_PATH, post(post_token));
+    }
+    router.with_state(Arc::new(app))
+}
+
+fn oauth_config(app: &App) -> &oauth::Config {
+    app.oauth.as_ref().expect("an OAuth route")
+}
+
+fn no_store_json(status: StatusCode, body: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn resource_metadata(State(app): State<Arc<App>>) -> Response {
+    Json(oauth_config(&app).resource_metadata()).into_response()
+}
+
+async fn server_metadata(State(app): State<Arc<App>>) -> Response {
+    Json(oauth_config(&app).server_metadata()).into_response()
+}
+
+async fn post_register(body: Bytes) -> Response {
+    match oauth::register(&body) {
+        Ok(client) => no_store_json(StatusCode::CREATED, client),
+        Err(error) => no_store_json(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+fn form(bytes: &[u8]) -> Vec<(String, String)> {
+    url::form_urlencoded::parse(bytes).into_owned().collect()
+}
+
+fn html(status: StatusCode, page: String) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; \
+                 form-action 'self' https://chatgpt.com; frame-ancestors 'none'",
+            ),
+        ],
+        page,
+    )
+        .into_response()
+}
+
+fn redirect(to: String) -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, to),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+/// The sign-in page, or why there is none.
+fn authorize(app: &App, params: &[(String, String)]) -> Result<oauth::Request, Box<Response>> {
+    let config = oauth_config(app);
+    oauth::check_request(config, params).map_err(|refused| {
+        Box::new(match refused {
+            oauth::Refusal::There(error, request) => {
+                redirect(oauth::back(config, &request, &[("error", &error)]))
+            }
+            oauth::Refusal::Here(why) => html(StatusCode::BAD_REQUEST, oauth::refusal_page(&why)),
+        })
+    })
+}
+
+async fn get_authorize(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -> Response {
+    let params = form(query.unwrap_or_default().as_bytes());
+    // Checking a client may fetch its metadata document from chatgpt.com.
+    tokio::task::block_in_place(|| match authorize(&app, &params) {
+        Ok(_) => html(StatusCode::OK, oauth::login_page(&params, None)),
+        Err(response) => *response,
+    })
+}
+
+async fn post_authorize(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let params = form(&body);
+    tokio::task::block_in_place(|| {
+        let request = match authorize(&app, &params) {
+            Ok(request) => request,
+            Err(response) => return *response,
+        };
+        let code = params
+            .iter()
+            .find(|(k, _)| k == "login_code")
+            .map_or("", |(_, v)| v.as_str());
+        if !crate::pair::consume_login(app.store.root(), oauth::AGENT, code) {
+            let problem = "That code is wrong, used or expired. Make a new one with \
+                           `lucid-dream pair chatgpt --oauth`.";
+            return html(StatusCode::OK, oauth::login_page(&params, Some(problem)));
+        }
+        match oauth::grant_code(app.store.root(), &request) {
+            Ok(code) => {
+                eprintln!("lucid-dream: chatgpt signed in with OAuth");
+                redirect(oauth::back(
+                    oauth_config(&app),
+                    &request,
+                    &[("code", &code)],
+                ))
+            }
+            Err(_) => html(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                oauth::refusal_page("lucid-dream could not save the sign-in; try again"),
+            ),
+        }
+    })
+}
+
+async fn post_token(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    match oauth::token(oauth_config(&app), app.store.root(), &form(&body)) {
+        Ok(tokens) => no_store_json(StatusCode::OK, tokens),
+        Err(error) => no_store_json(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+/// `/oauth/mcp` answers POSTs only; events go out as webhooks, not a stream.
+async fn no_stream(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    oauth_refusal(&app, &headers).unwrap_or_else(|| StatusCode::METHOD_NOT_ALLOWED.into_response())
+}
+
+/// `None` when the caller holds a live OAuth access token, else the refusal.
+fn oauth_refusal(app: &App, headers: &HeaderMap) -> Option<Response> {
+    let config = oauth_config(app);
+    if !config.origin_allowed(headers) {
+        return Some((StatusCode::FORBIDDEN, "origin not allowed").into_response());
+    }
+    match oauth::bearer(headers) {
+        Some(token) if oauth::authenticate(app.store.root(), token) => None,
+        Some(_) => Some(config.denied(true)),
+        None => Some(config.denied(headers.contains_key(header::AUTHORIZATION))),
+    }
+}
+
+fn oauth_mcp(app: &App, headers: &HeaderMap, body: &[u8]) -> Response {
+    if let Some(response) = oauth_refusal(app, headers) {
+        return response;
+    }
+    let Ok(msg) = serde_json::from_slice::<Value>(body) else {
+        let reply = mcp::error(Value::Null, -32700, "parse error");
+        return (StatusCode::BAD_REQUEST, Json(reply)).into_response();
+    };
+    // Sealed like the ChatGPT door: a door caller, never a local one.
+    match mcp::handle_from(&app.store, oauth::AGENT, true, false, &msg) {
+        Some(mut reply) => {
+            if msg["method"] == "tools/list" {
+                oauth::annotate_tools(&mut reply);
+            }
+            no_store_json(StatusCode::OK, reply)
+        }
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn post_oauth_mcp(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    // `events/subscribe` calls the subscriber's endpoint and may wait on it.
+    tokio::task::block_in_place(|| oauth_mcp(&app, &headers, &body))
 }
 
 /// Pairing: a one-time code is exchanged for the token of the agent it was
@@ -338,7 +522,353 @@ mod tests {
             tokens: tokens::path(&t.0),
             loopback,
             only: only.map(|(a, l)| (a.to_string(), l.to_string())),
+            oauth: None,
         }
+    }
+
+    /// What a test client gets back from the router.
+    struct Got {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    }
+
+    fn call(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: String,
+    ) -> Got {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = rt
+            .block_on(
+                router
+                    .clone()
+                    .oneshot(req.body(axum::body::Body::from(body)).unwrap()),
+            )
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = rt
+            .block_on(axum::body::to_bytes(response.into_body(), 1_000_000))
+            .unwrap();
+        Got {
+            status,
+            headers,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    fn rpc_body(method: &str, params: Value) -> String {
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+            .to_string()
+    }
+
+    #[test]
+    fn chatgpt_signs_in_with_oauth_beside_the_bearer_door() {
+        use crate::oauth::tests::{authorize_params, challenge, REDIRECT, RESOURCE, VERIFIER};
+        use serde_json::json;
+        let t = Temp::new();
+        let relay = Tokens::add(&tokens::path(&t.0), "chatgpt", DEFAULT_LABEL).unwrap();
+        let mut a = app(&t, true, Some(("chatgpt", DEFAULT_LABEL)));
+        a.oauth = Some(oauth::Config::new(RESOURCE).unwrap());
+        let r = router(a);
+        let json_of = |g: &Got| serde_json::from_str::<Value>(&g.body).unwrap();
+
+        // Without a token, /oauth/mcp points at the metadata.
+        let denied = call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &[],
+            rpc_body("initialize", json!({})),
+        );
+        assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
+        let challenge_header = denied.headers[header::WWW_AUTHENTICATE].to_str().unwrap();
+        assert!(challenge_header.contains(
+            "resource_metadata=\"https://pc.tailnet.ts.net:10000/.well-known/oauth-protected-resource\""
+        ));
+        let prm = json_of(&call(
+            &r,
+            "GET",
+            "/.well-known/oauth-protected-resource",
+            &[],
+            "".into(),
+        ));
+        assert_eq!(prm["resource"], RESOURCE);
+        let asm = json_of(&call(
+            &r,
+            "GET",
+            "/.well-known/oauth-authorization-server",
+            &[],
+            "".into(),
+        ));
+        assert_eq!(asm["issuer"], prm["authorization_servers"][0]);
+
+        // Register, open the sign-in page, give a wrong then a right code.
+        let reg = call(
+            &r,
+            "POST",
+            "/oauth/register",
+            &[("content-type", "application/json")],
+            json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none"}).to_string(),
+        );
+        assert_eq!(reg.status, StatusCode::CREATED);
+        let client = json_of(&reg)["client_id"].as_str().unwrap().to_string();
+        let params = authorize_params(&client);
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&params)
+            .finish();
+        let page = call(
+            &r,
+            "GET",
+            &format!("/oauth/authorize?{query}"),
+            &[],
+            "".into(),
+        );
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("lucid-dream pair chatgpt --oauth"));
+        assert!(page.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+        let form_type = [("content-type", "application/x-www-form-urlencoded")];
+        let post = |code: &str| {
+            let mut fields = params.clone();
+            fields.push(("login_code".into(), code.into()));
+            let body: String = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&fields)
+                .finish();
+            call(&r, "POST", "/oauth/authorize", &form_type, body)
+        };
+        let wrong = post("LD-AAAAA-AAAAA-AAAAA");
+        assert_eq!(wrong.status, StatusCode::OK);
+        assert!(wrong.body.contains("wrong, used or expired"));
+        let code = crate::pair::create(&t.0, "chatgpt", crate::pair::LOGIN_LABEL, 10).unwrap();
+        let back = post(&code);
+        assert_eq!(back.status, StatusCode::FOUND);
+        let location = url::Url::parse(back.headers[header::LOCATION].to_str().unwrap()).unwrap();
+        assert!(location.as_str().starts_with(REDIRECT));
+        let got: std::collections::HashMap<_, _> = location.query_pairs().into_owned().collect();
+        assert_eq!(got["state"], "xyz");
+        assert_eq!(got["iss"], "https://pc.tailnet.ts.net:10000");
+        // The login code is spent.
+        assert_eq!(post(&code).status, StatusCode::OK);
+
+        // Exchange the code, then speak MCP as the sealed chatgpt agent.
+        let token_body: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "authorization_code"),
+                ("code", got["code"].as_str()),
+                ("code_verifier", VERIFIER),
+                ("redirect_uri", REDIRECT),
+                ("client_id", client.as_str()),
+                ("resource", RESOURCE),
+            ])
+            .finish();
+        let issued = call(&r, "POST", "/oauth/token", &form_type, token_body);
+        assert_eq!(issued.status, StatusCode::OK);
+        assert_eq!(issued.headers[header::CACHE_CONTROL], "no-store");
+        let access = json_of(&issued)["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = format!("Bearer {access}");
+        let with_auth = [
+            ("authorization", auth.as_str()),
+            ("content-type", "application/json"),
+        ];
+        let init = json_of(&call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &with_auth,
+            rpc_body("initialize", json!({"protocolVersion": "2025-03-26"})),
+        ));
+        assert_eq!(init["result"]["capabilities"]["events"], json!({}));
+        let tools = json_of(&call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &with_auth,
+            rpc_body("tools/list", json!({})),
+        ));
+        for tool in tools["result"]["tools"].as_array().unwrap() {
+            assert_eq!(tool["_meta"]["securitySchemes"][0]["type"], "oauth2");
+        }
+        let events = json_of(&call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &with_auth,
+            rpc_body("events/list", json!({})),
+        ));
+        assert_eq!(events["result"]["events"][0]["name"], "message.new");
+        // It may not subscribe a private address, or for another agent.
+        let mut sub = crate::events::tests::sub_params("http://127.0.0.1:9/hook");
+        let private = json_of(&call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &with_auth,
+            rpc_body("events/subscribe", sub.clone()),
+        ));
+        assert_eq!(private["error"]["code"], -32602);
+        sub = crate::events::tests::sub_params("https://example.test/hook");
+        sub["arguments"] = json!({"agent": "claude"});
+        let theirs = json_of(&call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &with_auth,
+            rpc_body("events/subscribe", sub),
+        ));
+        assert!(theirs["error"].is_object());
+        // Sealed: session records stay out of reach, as on the door.
+        let logged = mcp::handle(
+            &app(&t, true, None).store,
+            "claude",
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"log","arguments":{"record":"private","session":"s1"}}}),
+        )
+        .unwrap();
+        let record = logged["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("recorded: ")
+            .unwrap()
+            .to_string();
+        let read = json_of(&call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &with_auth,
+            rpc_body(
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": record}}),
+            ),
+        ));
+        assert_eq!(read["result"]["isError"], true);
+        // GET is not a stream here.
+        assert_eq!(
+            call(&r, "GET", "/oauth/mcp", &with_auth, "".into()).status,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        // A browser on another origin is refused.
+        let evil = [
+            ("authorization", auth.as_str()),
+            ("origin", "https://evil.test"),
+        ];
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/oauth/mcp",
+                &evil,
+                rpc_body("tools/list", json!({}))
+            )
+            .status,
+            StatusCode::FORBIDDEN
+        );
+
+        // The two credentials stay apart: the relay's token is not an OAuth
+        // token, the OAuth token does not open /mcp, and /mcp still works.
+        let relay_auth = format!("Bearer {relay}");
+        let relay_h = [
+            ("authorization", relay_auth.as_str()),
+            ("content-type", "application/json"),
+        ];
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/oauth/mcp",
+                &relay_h,
+                rpc_body("tools/list", json!({}))
+            )
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/mcp",
+                &with_auth,
+                rpc_body("tools/list", json!({}))
+            )
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/mcp",
+                &relay_h,
+                rpc_body("tools/list", json!({}))
+            )
+            .status,
+            StatusCode::OK
+        );
+
+        // Revoked: the OAuth token stops, the relay goes on.
+        oauth::revoke(&t.0).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/oauth/mcp",
+                &with_auth,
+                rpc_body("tools/list", json!({}))
+            )
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/mcp",
+                &relay_h,
+                rpc_body("tools/list", json!({}))
+            )
+            .status,
+            StatusCode::OK
+        );
+        let _ = challenge();
+    }
+
+    #[test]
+    fn oauth_routes_exist_only_where_turned_on() {
+        let t = Temp::new();
+        let r = router(app(&t, true, Some(("chatgpt", DEFAULT_LABEL))));
+        for path in ["/oauth/mcp", "/oauth/token", "/oauth/register"] {
+            assert_eq!(
+                call(&r, "POST", path, &[], "{}".into()).status,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            call(
+                &r,
+                "GET",
+                "/.well-known/oauth-authorization-server",
+                &[],
+                "".into()
+            )
+            .status,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]
