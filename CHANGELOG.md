@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.24.1 (2026-12-20)
+
+- Fix: ChatGPT could not add the direct connection. `/oauth/mcp` refused any
+  request with an `Origin` other than the door's own with 403, so ChatGPT's
+  first probe, sent from `https://chatgpt.com`, never got the 401 that points
+  it to the OAuth settings. `https://chatgpt.com` is now accepted as an
+  origin; the access token is still required.
+- The OAuth door logs one line per request (time, method, path, status,
+  Origin) to stderr, so a failed connect shows what was asked and answered.
+  Query strings and other headers are never logged.
+
 ## 0.24.0 (2026-12-20)
 
 - A direct ChatGPT connection: `serve --chatgpt-oauth https://<host>:<port>/oauth/mcp`

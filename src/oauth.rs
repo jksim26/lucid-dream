@@ -33,6 +33,8 @@ use crate::util::{sha256_hex, unix_now};
 pub const RESOURCE_PATH: &str = "/oauth/mcp";
 pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 pub const SERVER_METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
+/// The origin ChatGPT's connector service calls from.
+pub const CHATGPT_ORIGIN: &str = "https://chatgpt.com";
 pub const AUTHORIZE_PATH: &str = "/oauth/authorize";
 pub const TOKEN_PATH: &str = "/oauth/token";
 pub const REGISTER_PATH: &str = "/oauth/register";
@@ -138,13 +140,16 @@ impl Config {
             .into_response()
     }
 
-    /// A browser may call `/oauth/mcp` only from this door's own origin.
+    /// A browser may call `/oauth/mcp` only from this door's own origin or
+    /// from ChatGPT, whose connector service sends `Origin: https://chatgpt.com`.
+    /// The access token is still required either way.
     pub fn origin_allowed(&self, headers: &HeaderMap) -> bool {
         let mut origins = headers.get_all(header::ORIGIN).iter();
         match origins.next() {
             None => true,
             Some(origin) => {
-                origins.next().is_none() && origin.to_str().ok() == Some(self.issuer.as_str())
+                origins.next().is_none()
+                    && matches!(origin.to_str(), Ok(o) if o == self.issuer || o == CHATGPT_ORIGIN)
             }
         }
     }

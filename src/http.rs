@@ -129,9 +129,31 @@ fn router(app: App) -> Router {
                 oauth::AUTHORIZE_PATH,
                 get(get_authorize).post(post_authorize),
             )
-            .route(oauth::TOKEN_PATH, post(post_token));
+            .route(oauth::TOKEN_PATH, post(post_token))
+            .layer(axum::middleware::from_fn(log_request));
     }
     router.with_state(Arc::new(app))
+}
+
+/// One line per request on the OAuth door, so a failed connect shows what the
+/// client asked for and what it got. Only the path is logged: the query holds
+/// sign-in codes and state, and no header value but Origin is written.
+async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+        .map(|o| format!(" origin={o}"))
+        .unwrap_or_default();
+    let response = next.run(request).await;
+    eprintln!(
+        "lucid-dream: {} {method} {path} -> {}{origin}",
+        crate::util::Utc::now().iso(),
+        response.status().as_u16()
+    );
+    response
 }
 
 fn oauth_config(app: &App) -> &oauth::Config {
@@ -778,6 +800,36 @@ mod tests {
             )
             .status,
             StatusCode::FORBIDDEN
+        );
+        // ChatGPT's connector service calls from https://chatgpt.com: its
+        // first, unsigned probe must get the sign-in challenge, not a 403,
+        // or ChatGPT never finds the OAuth settings.
+        let probe = call(
+            &r,
+            "POST",
+            "/oauth/mcp",
+            &[("origin", "https://chatgpt.com")],
+            rpc_body("initialize", json!({})),
+        );
+        assert_eq!(probe.status, StatusCode::UNAUTHORIZED);
+        assert!(probe.headers[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .contains("resource_metadata="));
+        let from_chatgpt = [
+            ("authorization", auth.as_str()),
+            ("origin", "https://chatgpt.com"),
+        ];
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/oauth/mcp",
+                &from_chatgpt,
+                rpc_body("tools/list", json!({}))
+            )
+            .status,
+            StatusCode::OK
         );
 
         // The two credentials stay apart: the relay's token is not an OAuth
