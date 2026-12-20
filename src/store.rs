@@ -1308,10 +1308,15 @@ impl Store {
         let live = presence.live
             || (before["live"] == true
                 && presence.at - before["at"].as_i64().unwrap_or(0) <= LISTENING_SECS);
-        let entry = serde_json::json!({
+        let mut entry = serde_json::json!({
             "number": number, "title": title, "device": device,
             "project": field(&presence.project), "live": live, "at": presence.at,
         });
+        // A Claude cloud session's id, kept as given: the file name folds its
+        // case, and waking the session needs it exactly.
+        if crate::cloud::is_cloud_id(presence.id.trim()) {
+            entry["cloud"] = serde_json::Value::String(presence.id.trim().to_string());
+        }
         fs::write(mine, entry.to_string())?;
         Ok(number.to_string())
     }
@@ -1351,7 +1356,8 @@ impl Store {
                 }
                 found.push(Presence {
                     agent: agent.clone(),
-                    id: String::new(),
+                    // Only a cloud session's id is kept; others need none here.
+                    id: text("cloud"),
                     session: entry["number"].as_u64().unwrap_or(0).to_string(),
                     title: text("title"),
                     device: text("device"),
@@ -1494,6 +1500,27 @@ mod message_tests {
             at: crate::util::unix_now(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_cloud_session_keeps_its_exact_id_and_others_keep_none() {
+        let t = Temp::new();
+        let s = t.store();
+        let cloud = "session_01LN7T5LY62KkVpdbiw8YXmY";
+        assert_eq!(around(&s, "claude", cloud, false), "1");
+        assert_eq!(around(&s, "claude", "0d6789be-a447-4753-ae49", false), "2");
+        let ids: Vec<(String, String)> = s
+            .who(crate::util::unix_now())
+            .into_iter()
+            .map(|p| (p.session, p.id))
+            .collect();
+        assert_eq!(
+            ids,
+            [("1".into(), cloud.into()), ("2".into(), String::new())]
+        );
+        // A later check-in keeps the same number and the exact id.
+        assert_eq!(around(&s, "claude", cloud, true), "1");
+        assert_eq!(s.who(crate::util::unix_now())[0].id, cloud);
     }
 
     #[test]
