@@ -386,6 +386,11 @@ pub fn who_is_around(store: &Store, me: &str) -> String {
                 };
                 format!("not listening, last seen {ago} ago")
             };
+            let state = if crate::cloud::command().is_some() && crate::cloud::is_cloud_id(&p.id) {
+                format!("{state}; a cloud session, woken when a message names it")
+            } else {
+                state
+            };
             let about = match p.title.as_str() {
                 "" => String::new(),
                 title => format!(" \"{title}\""),
@@ -623,7 +628,12 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
                             (list, _) => format!("{to} (session {})", list.join(", ")),
                         };
                         // Wake recipients that have a webhook; others read it when they next look.
-                        let woken = webhook::nudge(store.root(), &to, who);
+                        let mut woken = webhook::nudge(store.root(), &to, who);
+                        // Claude cloud sessions are woken by session, not by agent.
+                        let present = store.who(unix_now());
+                        for session in crate::cloud::wake(&present, &to, &sent.sessions, who) {
+                            woken.push(format!("{to} {session}"));
+                        }
                         if woken.is_empty() {
                             format!("sent to {whom}: {}", sent.path)
                         } else {

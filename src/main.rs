@@ -3,6 +3,7 @@
 mod brief;
 mod channel;
 mod client;
+mod cloud;
 mod doctor;
 mod dream;
 mod eval;
@@ -76,6 +77,9 @@ On the machine that holds the memory:
                                                 disk folder); restore with git clone
   lucid-dream serve --root <dir> --bind ADDR --only <agent>/<label>
                                                 a door by itself: accepts that one token only
+  lucid-dream serve ... --cloud-wake claude     wake a Claude cloud session that checked in
+                                                with its id when a message names it, by
+                                                running claude -p --cloud <id> here
   lucid-dream serve ... --chatgpt-oauth https://<host>:<port>/oauth/mcp
                                                 let ChatGPT sign in on its door and use
                                                 /oauth/mcp; /mcp keeps its bearer token.
@@ -529,10 +533,16 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             "--dream-model",
             "--backup-to",
             "--chatgpt-oauth",
+            "--cloud-wake",
         ],
         &["--stdio", "--auto-upgrade"],
     )?;
     let store = args.store()?;
+    // `--cloud-wake claude`: wake Claude cloud sessions that checked in with
+    // their own id, by queueing a nudge into them with `claude -p --cloud`.
+    if let Some(command) = args.option("--cloud-wake") {
+        std::env::set_var(cloud::ENV, command);
+    }
     if args.switches.contains("--stdio") {
         let who = args
             .option("--as")

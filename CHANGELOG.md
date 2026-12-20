@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.25.0 (2026-12-20)
+
+- Wake Claude cloud sessions. A cloud session that checks in with its own id
+  (`session_...` or `cse_...`) is woken when a message names it (by number,
+  or when `send` picks it): the server runs
+  `claude -p "<nudge>" --cloud <id>`, Claude Code's documented way to queue a
+  message into an existing cloud session. Turn it on with
+  `serve --cloud-wake claude` or `LUCID_CLOUD_WAKE`, on a machine signed in
+  with `claude auth login`. Like a webhook, the queued text only says who has
+  mail and from whom, never the mail; one nudge per session per 30 seconds.
+- `who` marks such sessions as cloud sessions woken when a message names them.
+
 ## 0.24.2 (2026-12-20)
 
 - `--chatgpt-oauth` may now go on a lone loopback `--only <agent>/<label>`
