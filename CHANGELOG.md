@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.25.1 (2026-12-20)
+
+- Fix: cloud sessions were never woken. Check-in folds a session id into a
+  lowercase file name, and `who` returned no id at all, so the exact,
+  case-sensitive `session_...` id that `claude --cloud` needs was lost. A
+  cloud session's id is now kept as given in its presence entry. Sessions that
+  checked in before this release must check in again.
+
 ## 0.25.0 (2026-12-20)
 
 - Wake Claude cloud sessions. A cloud session that checks in with its own id
