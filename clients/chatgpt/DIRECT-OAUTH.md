@@ -18,20 +18,23 @@ Check that "Add custom MCP server" appears in your ChatGPT before you start.
 
 ## 1. Turn it on (on the machine that holds the memory)
 
-Add `--chatgpt-oauth` with the public address of `/oauth/mcp` on the ChatGPT
-door, the same host and port as the door's `/mcp`:
+Add `--chatgpt-oauth` with the public address of `/oauth/mcp`. That address
+must be on **port 443**: ChatGPT's connector service did not reach a Tailscale
+Funnel address on port 10000 (no request ever arrived), and Funnel offers only
+443, 8443 and 10000. Put it on the door your Funnel serves on 443, even if
+that door belongs to another agent; that door's `/mcp` keeps its own token:
 
 ```bash
-lucid-dream serve --root <memory dir> --doors chatgpt=7883 \
-  --chatgpt-oauth https://<pc-name>.<tailnet>.ts.net:10000/oauth/mcp
+lucid-dream serve --root <memory dir> --bind 127.0.0.1:7881 --only claude/phone \
+  --chatgpt-oauth https://<pc-name>.<tailnet>.ts.net/oauth/mcp
 ```
 
-Keep your other `serve` options (`--doors grok=...`, `--dream-at`, ...) as
-they are. `LUCID_OAUTH_RESOURCE` does the same as the flag. No tunnel change
-is needed: the existing Funnel on port 10000 already reaches the door.
+On a lone `--only` door like this it shares the door's address. With
+`--doors chatgpt=PORT` it goes on the ChatGPT door instead.
+`LUCID_OAUTH_RESOURCE` does the same as the flag.
 
 Check it from any browser:
-`https://<pc-name>.<tailnet>.ts.net:10000/.well-known/oauth-authorization-server`
+`https://<pc-name>.<tailnet>.ts.net/.well-known/oauth-authorization-server`
 shows the sign-in endpoints.
 
 ## 2. Connect ChatGPT

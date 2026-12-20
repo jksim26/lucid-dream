@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.24.2 (2026-12-20)
+
+- `--chatgpt-oauth` may now go on a lone loopback `--only <agent>/<label>`
+  door of any agent, so ChatGPT's sign-in can share another door's public
+  address. ChatGPT's connector service never reached a Tailscale Funnel
+  address on port 10000 (no request arrived in the door's log), while
+  port 443 works; Funnel offers only 443, 8443 and 10000. That door's `/mcp`
+  keeps its own bearer token; `/oauth/mcp` is ChatGPT's.
+
 ## 0.24.1 (2026-12-20)
 
 - Fix: ChatGPT could not add the direct connection. `/oauth/mcp` refused any

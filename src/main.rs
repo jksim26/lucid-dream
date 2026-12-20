@@ -78,7 +78,9 @@ On the machine that holds the memory:
                                                 a door by itself: accepts that one token only
   lucid-dream serve ... --chatgpt-oauth https://<host>:<port>/oauth/mcp
                                                 let ChatGPT sign in on its door and use
-                                                /oauth/mcp; /mcp keeps its bearer token
+                                                /oauth/mcp; /mcp keeps its bearer token.
+                                                On a lone --only door of another agent it
+                                                shares that door's address
   lucid-dream serve --root <dir> --stdio [--as <agent>]
   lucid-dream dream --root <dir> [--dry-run] [--backup-to <folder>]
                                                 consolidate the inbox and commit
@@ -557,7 +559,8 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
     let tokens = tokens::path(store.root());
     let root = store.root().to_path_buf();
     // `--chatgpt-oauth <public /oauth/mcp address>`: ChatGPT may sign in on
-    // its door. Only a loopback ChatGPT door, the one a tunnel points at.
+    // its door, a loopback door a tunnel points at: the ChatGPT door, or a
+    // lone door of another agent that shares its public address.
     let oauth_at = args
         .option("--chatgpt-oauth")
         .or_else(|| env("LUCID_OAUTH_RESOURCE"));
@@ -599,10 +602,18 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             },
         ));
     }
+    // A lone loopback door may carry ChatGPT's sign-in beside its own token,
+    // so one public address (one tunnel port) serves both: its /mcp stays
+    // that door's bearer route, /oauth/mcp is ChatGPT's.
+    if let (Some(at), [(addr, app)]) = (&oauth_at, listeners.as_mut_slice()) {
+        if app.oauth.is_none() && app.only.is_some() && addr.ip().is_loopback() {
+            app.oauth = Some(oauth::Config::new(at)?);
+        }
+    }
     if oauth_at.is_some() && listeners.iter().all(|(_, app)| app.oauth.is_none()) {
         return Err(
-            "--chatgpt-oauth needs a loopback ChatGPT door: --doors chatgpt=PORT \
-                    or --only chatgpt/<label>"
+            "--chatgpt-oauth needs a loopback door: --doors chatgpt=PORT, \
+                    or a lone --only <agent>/<label> on a loopback address"
                 .into(),
         );
     }
