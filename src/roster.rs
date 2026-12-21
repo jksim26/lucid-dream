@@ -302,11 +302,11 @@ pub fn render(store: &Store, inputs: Inputs, now: i64) -> String {
             ("", f) => format!(" ({f})"),
             (d, f) => format!(" on {d} ({f})"),
         };
+        // Which session is asking is not known here, so none is marked as you.
         format!(
-            "  {} #{}{}{title}{place}: {}{wake}\n",
+            "  {} #{}{title}{place}: {}{wake}\n",
             p.agent,
             p.session,
-            you(&p.agent),
             describe(st, session_at(p), now)
         )
     };
@@ -468,11 +468,14 @@ mod tests {
             "{out}"
         );
         assert!(out.contains(&format!(
-            "\nCloud sessions\n  claude #{cloud} (you) on claude-code-cloud (jksim26/lucid-dream): working, active 5 min ago; woken when a message names it\n"
+            "\nCloud sessions\n  claude #{cloud} on claude-code-cloud (jksim26/lucid-dream): working, active 5 min ago; woken when a message names it\n"
         )), "{out}");
-        assert!(out.contains(&format!(
-            "\nLocal sessions\n  claude #{local} (you) on sim (X:\\Claude): working, active 1 min ago\n"
-        )), "{out}");
+        assert!(
+            out.contains(&format!(
+            "\nLocal sessions\n  claude #{local} on sim (X:\\Claude): working, active 1 min ago\n"
+        )),
+            "{out}"
+        );
         assert!(
             out.contains("Quiet 3+ days (a message still reaches them): chatgpt, codex, grok\n"),
             "{out}"
