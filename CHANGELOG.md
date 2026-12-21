@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.2 (2026-12-21)
+
+- `who` no longer marks every session of the caller's agent "(you)": the
+  server cannot tell which session is asking. Only the agent's own row
+  carries the mark.
+
 ## 0.26.1 (2026-12-21)
 
 - `send` is safe to retry. A call whose answer is lost on the way back
