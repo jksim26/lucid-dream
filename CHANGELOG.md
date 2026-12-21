@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.26.3 (2026-12-21)
+
+- `send` accepts an agent signed in by OAuth (ChatGPT) or holding a live
+  events subscription, even with no bearer token of its own. Before, such an
+  agent was refused as unknown.
+
 ## 0.26.2 (2026-12-21)
 
 - `who` no longer marks every session of the caller's agent "(you)": the

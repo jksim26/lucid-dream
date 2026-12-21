@@ -752,6 +752,16 @@ pub fn authenticate(root: &Path, access: &str) -> bool {
         })
 }
 
+/// Whether ChatGPT is signed in: some grant can still be refreshed.
+pub fn signed_in(root: &Path) -> bool {
+    let now = unix_now();
+    load(root)["grants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|g| g["refresh_expires"].as_i64().is_some_and(|t| t > now))
+}
+
 /// `lucid-dream oauth status`.
 pub fn status(root: &Path) -> String {
     let state = load(root);
