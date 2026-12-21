@@ -1242,6 +1242,55 @@ impl Store {
         }
         Ok(kept.into_iter().map(|(m, _)| m).collect())
     }
+
+    /// The sessions of agent `who` that have unread messages addressed to them
+    /// alone, which `messages_for` returns only to a caller naming that
+    /// session. Lets a caller that named none learn that it should.
+    pub fn waiting_sessions(&self, who: &str) -> Result<Vec<String>, StoreError> {
+        check_name("agent", who)?;
+        let dir = self.root.join("messages");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let seen_text =
+            fs::read_to_string(self.root.join(".lucid").join("seen").join(who)).unwrap_or_default();
+        let seen: std::collections::HashSet<&str> = seen_text.lines().collect();
+        let around: std::collections::HashSet<String> = self
+            .who(crate::util::unix_now())
+            .into_iter()
+            .filter(|p| p.agent == who)
+            .map(|p| p.session)
+            .collect();
+        let mut files = Vec::new();
+        self.walk(&dir, &mut files)?;
+        let mut waiting = std::collections::BTreeSet::new();
+        for file in files {
+            let path = self.rel(&file);
+            if seen.contains(path.as_str()) {
+                continue;
+            }
+            let Some(m) = fs::read_to_string(&file)
+                .ok()
+                .and_then(|b| parse_message(path, &b))
+            else {
+                continue;
+            };
+            let addressed = if m.from == who {
+                m.to == who && !m.picked
+            } else {
+                m.to == who || m.to == EVERYONE
+            };
+            let Some(wanted) = m.session.filter(|_| addressed) else {
+                continue;
+            };
+            // An orphaned pick is returned to anyone already.
+            if m.picked && !around.contains(&wanted) {
+                continue;
+            }
+            waiting.extend(wanted.split(',').map(str::to_string));
+        }
+        Ok(waiting.into_iter().collect())
+    }
 }
 
 /// Presence: sessions announce themselves so other agents can see who is

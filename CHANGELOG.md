@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.25.2 (2026-12-21)
+
+- Fix: a message sent to one session by number was invisible to a `messages`
+  call that named no session, and the cloud wake-up told the session only to
+  "call `messages`", so a woken session found nothing. The wake-up now names
+  the session's number, and `messages` without `session` says which of the
+  agent's sessions have unread mail of their own.
+- The request log on an OAuth door no longer writes a `/mcp/<token>` path's
+  token (it shows `/mcp/[token]`), and each line now carries how long the
+  request took.
+
 ## 0.25.1 (2026-12-20)
 
 - Fix: cloud sessions were never woken. Check-in folds a session id into a
