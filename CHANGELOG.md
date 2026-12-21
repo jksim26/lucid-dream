@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.26.5 (2026-12-22)
+
+- Orca bots have no agent name in lucid-dream; to reach one, send to
+  `messenger` with a first line `For <bot name>:` and Messenger forwards it
+  inside Orca. `send`'s description and the server instructions say so, and
+  `send` to an unknown name adds this hint when `messenger` is a known agent.
+
 ## 0.26.4 (2026-12-21)
 
 - Meta Muse can connect directly as the agent `muse`, through the same
