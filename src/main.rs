@@ -16,6 +16,7 @@ mod init;
 mod mcp;
 mod oauth;
 mod pair;
+mod roster;
 mod setup;
 mod store;
 mod tokens;

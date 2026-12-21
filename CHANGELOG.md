@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.26.0 (2026-12-21)
+
+- `who` is now a roster. It groups what it lists as AI agents (agents
+  woken by webhook or MCP Events, and trusted messengers), cloud sessions and
+  local sessions, and marks each **working** (active in the last 15 minutes),
+  **idle** (active in the last 3 days) or listening. Anything with no
+  activity for 3 days is left out, and quiet agents share one line.
+- Activity comes from real signals: check-ins, every request an agent makes
+  (recorded in `.lucid/activity/`, per session when a tool call names it:
+  `session` for `messages`, `from_session` for the others) and the messages
+  an agent sent. Before, a session's only signal was its last check-in.
+- A session with no device and no folder (a bot announcing itself) is folded
+  into its agent instead of being listed as a session.
+
 ## 0.25.2 (2026-12-21)
 
 - Fix: a message sent to one session by number was invisible to a `messages`
