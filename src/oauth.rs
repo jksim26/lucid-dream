@@ -1,14 +1,17 @@
-//! OAuth for a direct ChatGPT connection, served on the ChatGPT door.
+//! OAuth for direct ChatGPT and Meta Muse connections, served on one door.
 //!
-//! ChatGPT's "Add custom MCP server" signs in with OAuth only, and a door
+//! ChatGPT's "Add custom MCP server" and Muse's custom connectors sign in
+//! with OAuth only, and a door
 //! takes only its own bearer token. So for one owner, lucid-dream is its own
 //! authorization server: the login page asks for a one-time code from
-//! `lucid-dream pair chatgpt --oauth`, which only someone at the machine that
-//! holds the memory can make. ChatGPT registers by its Client ID Metadata
-//! Document on chatgpt.com (or by dynamic registration, limited to
-//! chatgpt.com redirects), proves the code with PKCE S256, and gets an opaque
-//! access token and a refresh token that changes on every use. Every request
-//! to `/oauth/mcp` then runs as the `chatgpt` agent, sealed like its door.
+//! `lucid-dream pair chatgpt|muse --oauth`, which only someone at the machine
+//! that holds the memory can make. ChatGPT registers by its Client ID Metadata
+//! Document on chatgpt.com, either client by dynamic registration limited to
+//! its own known callbacks; it proves the code with PKCE S256 and gets an
+//! opaque access token and a refresh token that changes on every use. The
+//! callback a sign-in returns to names the agent: a chatgpt.com callback signs
+//! in `chatgpt`, Meta's agent.meta.ai callback signs in `muse`. Every request
+//! to `/oauth/mcp` then runs as that agent, sealed like a door.
 //!
 //! Only hashes of codes and tokens are kept, in `.lucid/oauth.json`, and
 //! nothing about clients: a registered client's id carries its own
@@ -33,14 +36,18 @@ use crate::util::{sha256_hex, unix_now};
 pub const RESOURCE_PATH: &str = "/oauth/mcp";
 pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 pub const SERVER_METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
-/// The origin ChatGPT's connector service calls from.
-pub const CHATGPT_ORIGIN: &str = "https://chatgpt.com";
+/// The origins ChatGPT's and Muse's connector services may call from.
+pub const CLIENT_ORIGINS: [&str; 2] = ["https://chatgpt.com", "https://agent.meta.ai"];
 pub const AUTHORIZE_PATH: &str = "/oauth/authorize";
 pub const TOKEN_PATH: &str = "/oauth/token";
 pub const REGISTER_PATH: &str = "/oauth/register";
 pub const SCOPE: &str = "lucid-dream.chatgpt";
-/// The agent every OAuth request speaks as.
-pub const AGENT: &str = "chatgpt";
+/// The agents that may sign in with OAuth.
+pub const AGENTS: [&str; 2] = ["chatgpt", "muse"];
+/// A grant or code saved before Muse could sign in was ChatGPT's.
+const FIRST_AGENT: &str = "chatgpt";
+/// The one callback Muse's connector is sent back to.
+pub const MUSE_CALLBACK: &str = "https://agent.meta.ai/api/hatch/oauth/callback";
 
 const CODE_SECS: i64 = 5 * 60;
 const ACCESS_SECS: i64 = 60 * 60;
@@ -141,7 +148,8 @@ impl Config {
     }
 
     /// A browser may call `/oauth/mcp` only from this door's own origin or
-    /// from ChatGPT, whose connector service sends `Origin: https://chatgpt.com`.
+    /// from a client's connector service (ChatGPT sends `Origin:
+    /// https://chatgpt.com`).
     /// The access token is still required either way.
     pub fn origin_allowed(&self, headers: &HeaderMap) -> bool {
         let mut origins = headers.get_all(header::ORIGIN).iter();
@@ -149,7 +157,7 @@ impl Config {
             None => true,
             Some(origin) => {
                 origins.next().is_none()
-                    && matches!(origin.to_str(), Ok(o) if o == self.issuer || o == CHATGPT_ORIGIN)
+                    && matches!(origin.to_str(), Ok(o) if o == self.issuer || CLIENT_ORIGINS.contains(&o))
             }
         }
     }
@@ -278,9 +286,22 @@ fn same(a: &str, b: &str) -> bool {
 
 // -------------------------------------------------------------- clients --
 
-/// A callback ChatGPT may be sent back to: on chatgpt.com, at one of the two
-/// callback paths OpenAI documents, and nowhere else.
+/// The agent a callback signs in: `chatgpt` for one of the two callback paths
+/// OpenAI documents on chatgpt.com, `muse` for Meta's one callback, and none
+/// for anywhere else.
+pub fn agent_for_redirect(uri: &str) -> Option<&'static str> {
+    if uri == MUSE_CALLBACK {
+        return Some("muse");
+    }
+    chatgpt_redirect(uri).then_some("chatgpt")
+}
+
+/// A callback a client may be sent back to.
 pub fn allowed_redirect(uri: &str) -> bool {
+    agent_for_redirect(uri).is_some()
+}
+
+fn chatgpt_redirect(uri: &str) -> bool {
     let Some(parsed) = https(uri) else {
         return false;
     };
@@ -327,7 +348,7 @@ fn document_redirects(client_id: &str, doc: &Value) -> Result<Vec<String>, Strin
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|u| allowed_redirect(u))
+        .filter(|u| chatgpt_redirect(u))
         .map(str::to_string)
         .collect();
     if redirects.is_empty() {
@@ -395,7 +416,7 @@ fn fetch_document(client_id: &str) -> Result<Value, String> {
 
 /// A registered client's id: its callbacks, encoded. Nothing is stored, so
 /// registrations cannot push ChatGPT's own client out; a made-up id gains
-/// nothing, since only chatgpt.com callbacks are ever accepted.
+/// nothing, since only the clients' own callbacks are ever accepted.
 fn registered_id(redirects: &[String]) -> String {
     format!("ldc_{}", URL_SAFE_NO_PAD.encode(redirects.join(" ")))
 }
@@ -427,7 +448,7 @@ fn oauth_error(code: &str, description: &str) -> Value {
     json!({ "error": code, "error_description": description })
 }
 
-/// Dynamic client registration (RFC 7591), for chatgpt.com callbacks only.
+/// Dynamic client registration (RFC 7591), for the clients' own callbacks only.
 pub fn register(body: &[u8]) -> Result<Value, Value> {
     let asked: Value = serde_json::from_slice(body)
         .map_err(|_| oauth_error("invalid_client_metadata", "the body is not JSON"))?;
@@ -440,7 +461,7 @@ pub fn register(body: &[u8]) -> Result<Value, Value> {
     if redirects.is_empty() || !redirects.iter().all(|u| allowed_redirect(u)) {
         return Err(oauth_error(
             "invalid_redirect_uri",
-            "only ChatGPT's chatgpt.com callbacks may register here",
+            "only ChatGPT's and Muse's own callbacks may register here",
         ));
     }
     match asked["token_endpoint_auth_method"].as_str() {
@@ -470,6 +491,8 @@ pub fn register(body: &[u8]) -> Result<Value, Value> {
 pub struct Request {
     pub client_id: String,
     pub redirect_uri: String,
+    /// The agent this sign-in is for, named by its callback.
+    pub agent: &'static str,
     pub challenge: String,
     pub state: Option<String>,
 }
@@ -516,6 +539,7 @@ pub fn check(
     let request = Request {
         client_id: client_id.to_string(),
         redirect_uri: redirect_uri.to_string(),
+        agent: agent_for_redirect(redirect_uri).expect("a checked redirect"),
         challenge: param(params, "code_challenge").unwrap_or("").to_string(),
         state: param(params, "state").map(str::to_string),
     };
@@ -573,6 +597,7 @@ pub fn grant_code(root: &Path, request: &Request) -> Result<String, String> {
         state["codes"].as_array_mut().expect("a list").push(json!({
             "hash": hash,
             "client": request.client_id,
+            "agent": request.agent,
             "redirect_uri": request.redirect_uri,
             "challenge": request.challenge,
             "expires": unix_now() + CODE_SECS,
@@ -590,9 +615,10 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// The login page: the request travels in hidden fields, the owner adds the
-/// one-time code.
-pub fn login_page(params: &[(String, String)], problem: Option<&str>) -> String {
+/// The login page for `agent`: the request travels in hidden fields, the
+/// owner adds the one-time code.
+pub fn login_page(params: &[(String, String)], agent: &str, problem: Option<&str>) -> String {
+    let name = if agent == "muse" { "Muse" } else { "ChatGPT" };
     let hidden: String = params
         .iter()
         .filter(|(k, _)| k != "login_code")
@@ -610,16 +636,16 @@ pub fn login_page(params: &[(String, String)], problem: Option<&str>) -> String 
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-<title>Connect ChatGPT to lucid-dream</title><style>\
+<title>Connect {name} to lucid-dream</title><style>\
 body{{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#222}}\
 input[type=text]{{font:inherit;width:100%;padding:.5rem;box-sizing:border-box;letter-spacing:.05em}}\
 button{{font:inherit;margin-top:1rem;padding:.5rem 1.25rem}}code{{background:#f2f2f2;padding:0 .25rem}}\
 .problem{{color:#a00}}</style></head><body>\
-<h1>Connect ChatGPT to lucid-dream</h1>\
-<p>ChatGPT asks to read and write your shared memory as the <code>chatgpt</code> agent.</p>\
-<p><strong>Only continue if you just pressed Connect in your own ChatGPT.</strong> \
+<h1>Connect {name} to lucid-dream</h1>\
+<p>{name} asks to read and write your shared memory as the <code>{agent}</code> agent.</p>\
+<p><strong>Only continue if you just pressed Connect in your own {name}.</strong> \
 If someone sent you this link, close it.</p>\
-<p>On the computer that holds your memory, run <code>lucid-dream pair chatgpt --oauth</code> \
+<p>On the computer that holds your memory, run <code>lucid-dream pair {agent} --oauth</code> \
 and paste the code it prints. A code works once.</p>{problem}\
 <form method=\"post\" action=\"{AUTHORIZE_PATH}\">{hidden}\
 <label for=\"login_code\">Login code</label>\
@@ -652,12 +678,13 @@ fn pkce_matches(verifier: &str, challenge: &str) -> bool {
         )
 }
 
-fn new_grant(client: &str) -> (Value, Value) {
+fn new_grant(client: &str, agent: &str) -> (Value, Value) {
     let access = random("ldo_");
     let refresh = random("ldr_");
     let now = unix_now();
     let stored = json!({
         "client": client,
+        "agent": agent,
         "access": sha256_hex(access.as_bytes()),
         "access_expires": now + ACCESS_SECS,
         "refresh": sha256_hex(refresh.as_bytes()),
@@ -705,7 +732,8 @@ pub fn token(config: &Config, root: &Path, form: &[(String, String)]) -> Result<
                 if !pkce_matches(verifier, code["challenge"].as_str().unwrap_or("")) {
                     return Err(grant("the code verifier does not match"));
                 }
-                let (stored, reply) = new_grant(client);
+                let agent = code["agent"].as_str().unwrap_or(FIRST_AGENT);
+                let (stored, reply) = new_grant(client, agent);
                 state["grants"].as_array_mut().expect("a list").push(stored);
                 cap(&mut state["grants"], MAX_GRANTS, "created");
                 Ok(reply)
@@ -725,7 +753,8 @@ pub fn token(config: &Config, root: &Path, form: &[(String, String)]) -> Result<
                 }
                 // The old pair stops working the moment the new one exists.
                 let owner = grants[at]["client"].as_str().unwrap_or("").to_string();
-                let (stored, reply) = new_grant(&owner);
+                let agent = grant_agent(&grants[at]).to_string();
+                let (stored, reply) = new_grant(&owner, &agent);
                 grants[at] = stored;
                 Ok(reply)
             })
@@ -738,28 +767,36 @@ pub fn token(config: &Config, root: &Path, form: &[(String, String)]) -> Result<
     }
 }
 
-/// Whether `access` is a live access token.
-pub fn authenticate(root: &Path, access: &str) -> bool {
+fn grant_agent(grant: &Value) -> &str {
+    grant["agent"].as_str().unwrap_or(FIRST_AGENT)
+}
+
+/// The agent a live access token speaks as, if `access` is one.
+pub fn authenticate(root: &Path, access: &str) -> Option<String> {
     let hash = sha256_hex(access.as_bytes());
     let now = unix_now();
     load(root)["grants"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|g| {
+        .find(|g| {
             same(g["access"].as_str().unwrap_or(""), &hash)
                 && g["access_expires"].as_i64().is_some_and(|t| t > now)
         })
+        .map(|g| grant_agent(g).to_string())
 }
 
-/// Whether ChatGPT is signed in: some grant can still be refreshed.
-pub fn signed_in(root: &Path) -> bool {
+/// The agents signed in: each has some grant that can still be refreshed.
+pub fn signed_in(root: &Path) -> Vec<String> {
     let now = unix_now();
-    load(root)["grants"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|g| g["refresh_expires"].as_i64().is_some_and(|t| t > now))
+    let mut agents: Vec<String> = Vec::new();
+    for g in load(root)["grants"].as_array().into_iter().flatten() {
+        let agent = grant_agent(g).to_string();
+        if g["refresh_expires"].as_i64().is_some_and(|t| t > now) && !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+    agents
 }
 
 /// `lucid-dream oauth status`.
@@ -774,8 +811,9 @@ pub fn status(root: &Path) -> String {
         })
     };
     format!(
-        "OAuth for chatgpt: {} signed-in grant(s), {} code(s) waiting",
+        "OAuth: {} signed-in grant(s) ({}), {} code(s) waiting",
         count("grants", "refresh_expires"),
+        signed_in(root).join(", "),
         count("codes", "expires")
     )
 }
@@ -821,13 +859,20 @@ pub mod tests {
 
     /// Register by DCR and sign in: the tokens ChatGPT would hold.
     pub fn sign_in(root: &Path) -> (String, Value) {
+        sign_in_at(root, REDIRECT)
+    }
+
+    /// The same for the client sent back to `redirect`.
+    pub fn sign_in_at(root: &Path, redirect: &str) -> (String, Value) {
         let config = Config::new(RESOURCE).unwrap();
-        let client = register(json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes()).unwrap()
+        let client = register(json!({"redirect_uris": [redirect]}).to_string().as_bytes()).unwrap()
             ["client_id"]
             .as_str()
             .unwrap()
             .to_string();
-        let request = check_request(&config, &authorize_params(&client)).unwrap();
+        let mut params = authorize_params(&client);
+        params[2].1 = redirect.into();
+        let request = check_request(&config, &params).unwrap();
         let code = grant_code(root, &request).unwrap();
         let tokens = token(
             &config,
@@ -836,7 +881,7 @@ pub mod tests {
                 ("grant_type", "authorization_code"),
                 ("code", &code),
                 ("code_verifier", VERIFIER),
-                ("redirect_uri", REDIRECT),
+                ("redirect_uri", redirect),
                 ("client_id", &client),
                 ("resource", RESOURCE),
             ]),
@@ -983,8 +1028,8 @@ pub mod tests {
         let access = tokens["access_token"].as_str().unwrap();
         assert!(access.starts_with("ldo_"));
         assert_eq!(tokens["token_type"], "Bearer");
-        assert!(authenticate(&t.0, access));
-        assert!(!authenticate(&t.0, "ldo_wrong"));
+        assert_eq!(authenticate(&t.0, access).as_deref(), Some("chatgpt"));
+        assert_eq!(authenticate(&t.0, "ldo_wrong"), None);
         // Nothing secret is stored as given.
         let saved = fs::read_to_string(state_path(&t.0)).unwrap();
         assert!(!saved.contains(access));
@@ -997,21 +1042,21 @@ pub mod tests {
         ]);
         let renewed = token(&config, &t.0, &form).unwrap();
         assert_ne!(renewed["access_token"], tokens["access_token"]);
-        assert!(!authenticate(&t.0, access));
-        assert!(authenticate(
-            &t.0,
-            renewed["access_token"].as_str().unwrap()
-        ));
+        assert_eq!(authenticate(&t.0, access), None);
+        assert_eq!(
+            authenticate(&t.0, renewed["access_token"].as_str().unwrap()).as_deref(),
+            Some("chatgpt")
+        );
         assert_eq!(
             token(&config, &t.0, &form).unwrap_err()["error"],
             "invalid_grant"
         );
 
         revoke(&t.0).unwrap();
-        assert!(!authenticate(
-            &t.0,
-            renewed["access_token"].as_str().unwrap()
-        ));
+        assert_eq!(
+            authenticate(&t.0, renewed["access_token"].as_str().unwrap()),
+            None
+        );
         assert!(status(&t.0).contains("0 signed-in grant(s)"));
     }
 
@@ -1058,9 +1103,99 @@ pub mod tests {
 
     #[test]
     fn the_login_page_escapes_what_it_echoes() {
-        let page = login_page(&pairs(&[("state", "\"><script>x</script>")]), Some("<b>"));
+        let params = pairs(&[("state", "\"><script>x</script>")]);
+        let page = login_page(&params, "chatgpt", Some("<b>"));
         assert!(!page.contains("<script>x"));
         assert!(page.contains("&lt;b&gt;"));
         assert!(page.contains("lucid-dream pair chatgpt --oauth"));
+        let page = login_page(&params, "muse", None);
+        assert!(page.contains("Connect Muse to lucid-dream"));
+        assert!(page.contains("lucid-dream pair muse --oauth"));
+    }
+
+    #[test]
+    fn the_callback_names_the_agent_and_muse_signs_in_as_muse() {
+        assert_eq!(agent_for_redirect(MUSE_CALLBACK), Some("muse"));
+        assert_eq!(agent_for_redirect(REDIRECT), Some("chatgpt"));
+        for bad in [
+            "https://agent.meta.ai/api/hatch/oauth/callback/",
+            "https://agent.meta.ai/api/hatch/oauth/callback?x=1",
+            "https://agent.meta.ai/elsewhere",
+            "https://muse.ai/api/hatch/oauth/callback",
+            "http://agent.meta.ai/api/hatch/oauth/callback",
+        ] {
+            assert_eq!(agent_for_redirect(bad), None, "{bad}");
+        }
+        // A ChatGPT client document cannot list Muse's callback.
+        let id = "https://chatgpt.com/oauth/client.json";
+        let doc = json!({"client_id": id, "redirect_uris": [MUSE_CALLBACK]});
+        assert!(document_redirects(id, &doc).is_err());
+
+        let t = Temp::new();
+        let config = Config::new(RESOURCE).unwrap();
+        let client = register(
+            json!({"redirect_uris": [MUSE_CALLBACK]})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap()["client_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut params = authorize_params(&client);
+        params[2].1 = MUSE_CALLBACK.into();
+        let request = check_request(&config, &params).unwrap();
+        assert_eq!(request.agent, "muse");
+        let code = grant_code(&t.0, &request).unwrap();
+        let tokens = token(
+            &config,
+            &t.0,
+            &pairs(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("code_verifier", VERIFIER),
+                ("redirect_uri", MUSE_CALLBACK),
+                ("client_id", &client),
+                // A client that insists on a secret sends one; PKCE is the proof.
+                ("client_secret", "anything"),
+            ]),
+        )
+        .unwrap();
+        let access = tokens["access_token"].as_str().unwrap();
+        assert_eq!(authenticate(&t.0, access).as_deref(), Some("muse"));
+        assert_eq!(signed_in(&t.0), ["muse"]);
+        // A refresh keeps the agent.
+        let renewed = token(
+            &config,
+            &t.0,
+            &pairs(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            authenticate(&t.0, renewed["access_token"].as_str().unwrap()).as_deref(),
+            Some("muse")
+        );
+        sign_in(&t.0);
+        let mut both = signed_in(&t.0);
+        both.sort();
+        assert_eq!(both, ["chatgpt", "muse"]);
+        assert!(status(&t.0).contains("2 signed-in grant(s)"));
+    }
+
+    #[test]
+    fn a_grant_saved_before_muse_is_chatgpts() {
+        let t = Temp::new();
+        let (_, tokens) = sign_in(&t.0);
+        let mut state = load(&t.0);
+        for g in state["grants"].as_array_mut().unwrap() {
+            g.as_object_mut().unwrap().remove("agent");
+        }
+        save(&t.0, &state).unwrap();
+        let access = tokens["access_token"].as_str().unwrap();
+        assert_eq!(authenticate(&t.0, access).as_deref(), Some("chatgpt"));
+        assert_eq!(signed_in(&t.0), ["chatgpt"]);
     }
 }
