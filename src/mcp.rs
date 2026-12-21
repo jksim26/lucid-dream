@@ -329,11 +329,17 @@ fn tools() -> Value {
 /// days, grouped and marked working or idle: see `roster`.
 pub fn who_is_around(store: &Store, me: &str) -> String {
     let tokens = Tokens::load(&tokens::path(store.root())).ok();
-    let agents: Vec<String> = tokens
+    let mut agents: Vec<String> = tokens
         .iter()
         .flat_map(|t| t.agents())
         .map(str::to_string)
         .collect();
+    // An agent signed in by OAuth can log in too, with no token.
+    for agent in oauth::signed_in(store.root()) {
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
     let now = unix_now();
     let mut doorbells: std::collections::BTreeMap<String, crate::roster::Doorbell> =
         Default::default();
@@ -558,9 +564,7 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
                     .into_keys()
                     .collect();
                 also.extend(events::subscribed(store.root(), unix_now()));
-                if oauth::signed_in(store.root()) {
-                    also.push(oauth::AGENT.to_string());
-                }
+                also.extend(oauth::signed_in(store.root()));
                 for agent in also {
                     if !known.contains(&agent) {
                         known.push(agent);
@@ -1476,6 +1480,14 @@ mod tests {
         assert_eq!(send("chatgpt")["isError"], false);
         crate::oauth::revoke(&t.0).unwrap();
         assert_eq!(send("chatgpt")["isError"], true);
+
+        // Muse signs in by OAuth as its own agent, and `who` lists it.
+        assert_eq!(send("muse")["isError"], true);
+        crate::oauth::tests::sign_in_at(&t.0, crate::oauth::MUSE_CALLBACK);
+        assert_eq!(send("muse")["isError"], false);
+        assert_eq!(send("chatgpt")["isError"], true);
+        assert!(who_is_around(&s, "claude").contains("muse"));
+        crate::oauth::revoke(&t.0).unwrap();
 
         // An agent with only an events subscription; an expired one does not count.
         let sub = |agent: &str, expires: i64| {

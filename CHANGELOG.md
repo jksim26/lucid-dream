@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.26.4 (2026-12-21)
+
+- Meta Muse can connect directly as the agent `muse`, through the same
+  `/oauth/mcp` address as ChatGPT. The callback a sign-in returns to names
+  the agent: chatgpt.com signs in `chatgpt`, Meta's
+  `https://agent.meta.ai/api/hatch/oauth/callback` signs in `muse`. Make
+  Muse's one-time code with `lucid-dream pair muse --oauth`. A signed-in
+  agent is listed by `who` and accepted by `send`; grants saved before this
+  release stay ChatGPT's.
+
 ## 0.26.3 (2026-12-21)
 
 - `send` accepts an agent signed in by OAuth (ChatGPT) or holding a live

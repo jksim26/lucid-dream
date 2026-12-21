@@ -55,9 +55,10 @@ On the machine that holds the memory:
   lucid-dream pair <agent> [--label L] [--minutes N] --root <dir>
                                                 print a one-time code the agent exchanges for
                                                 its own token at /pair, so you never copy one
-  lucid-dream pair chatgpt --oauth --root <dir> print a one-time code for the sign-in page
-                                                of a direct ChatGPT connection
-  lucid-dream oauth status|revoke --root <dir>  show or end ChatGPT's OAuth sign-ins
+  lucid-dream pair chatgpt|muse --oauth --root <dir>
+                                                print a one-time code for the sign-in page
+                                                of a direct ChatGPT or Muse connection
+  lucid-dream oauth status|revoke --root <dir>  show or end ChatGPT's and Muse's OAuth sign-ins
   lucid-dream brief grok|chatgpt --root <dir> [--host NAME]
                                                 print a block to paste into that agent: its
                                                 address and a fresh pairing code, no token
@@ -82,8 +83,9 @@ On the machine that holds the memory:
                                                 with its id when a message names it, by
                                                 running claude -p --cloud <id> here
   lucid-dream serve ... --chatgpt-oauth https://<host>:<port>/oauth/mcp
-                                                let ChatGPT sign in on its door and use
-                                                /oauth/mcp; /mcp keeps its bearer token.
+                                                let ChatGPT and Muse sign in on its door
+                                                and use /oauth/mcp; /mcp keeps its bearer
+                                                token.
                                                 On a lone --only door of another agent it
                                                 shares that door's address
   lucid-dream serve --root <dir> --stdio [--as <agent>]
@@ -433,8 +435,10 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
         );
     };
     if args.switches.contains("--oauth") {
-        if agent != oauth::AGENT || args.option("--label").is_some() {
-            return Err("--oauth makes a sign-in code for chatgpt only, without --label".into());
+        if !oauth::AGENTS.contains(&agent.as_str()) || args.option("--label").is_some() {
+            return Err(
+                "--oauth makes a sign-in code for chatgpt or muse only, without --label".into(),
+            );
         }
         let minutes = match args.option("--minutes") {
             Some(m) => m.parse::<i64>().map_err(|_| "bad --minutes".to_string())?,
@@ -442,8 +446,8 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
         };
         let code = pair::create(store.root(), agent, pair::LOGIN_LABEL, minutes)?;
         eprintln!(
-            "sign-in code for ChatGPT's direct connection (works once, for {minutes} minutes; \
-             paste it on the lucid-dream sign-in page ChatGPT opens):"
+            "sign-in code for {agent}'s direct connection (works once, for {minutes} minutes; \
+             paste it on the lucid-dream sign-in page {agent} opens):"
         );
         println!("{code}");
         return Ok(());
@@ -579,7 +583,7 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
         oauth::Config::new(at)?;
     }
     let oauth_for = |addr: &SocketAddr, only: &Option<(String, String)>| {
-        let door = only.as_ref().is_some_and(|(a, _)| a == oauth::AGENT);
+        let door = only.as_ref().is_some_and(|(a, _)| a == "chatgpt");
         match &oauth_at {
             Some(at) if door && addr.ip().is_loopback() => oauth::Config::new(at).ok(),
             _ => None,

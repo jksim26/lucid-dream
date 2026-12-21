@@ -31,8 +31,8 @@ pub struct App {
     /// and nothing else. Put a tunnel in front of a door, never in front of
     /// the main listener.
     pub only: Option<(String, String)>,
-    /// Sign-in for a direct ChatGPT connection: `/oauth/mcp` and the OAuth
-    /// endpoints, on the ChatGPT door only. `/mcp` keeps its bearer token.
+    /// Sign-in for direct ChatGPT and Muse connections: `/oauth/mcp` and the
+    /// OAuth endpoints, on one door only. `/mcp` keeps its bearer token.
     pub oauth: Option<oauth::Config>,
 }
 
@@ -206,7 +206,8 @@ fn html(status: StatusCode, page: String) -> Response {
             (
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'none'; style-src 'unsafe-inline'; \
-                 form-action 'self' https://chatgpt.com; frame-ancestors 'none'",
+                 form-action 'self' https://chatgpt.com https://agent.meta.ai; \
+                 frame-ancestors 'none'",
             ),
         ],
         page,
@@ -242,7 +243,10 @@ async fn get_authorize(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -
     let params = form(query.unwrap_or_default().as_bytes());
     // Checking a client may fetch its metadata document from chatgpt.com.
     tokio::task::block_in_place(|| match authorize(&app, &params) {
-        Ok(_) => html(StatusCode::OK, oauth::login_page(&params, None)),
+        Ok(request) => html(
+            StatusCode::OK,
+            oauth::login_page(&params, request.agent, None),
+        ),
         Err(response) => *response,
     })
 }
@@ -258,14 +262,20 @@ async fn post_authorize(State(app): State<Arc<App>>, body: Bytes) -> Response {
             .iter()
             .find(|(k, _)| k == "login_code")
             .map_or("", |(_, v)| v.as_str());
-        if !crate::pair::consume_login(app.store.root(), oauth::AGENT, code) {
-            let problem = "That code is wrong, used or expired. Make a new one with \
-                           `lucid-dream pair chatgpt --oauth`.";
-            return html(StatusCode::OK, oauth::login_page(&params, Some(problem)));
+        let agent = request.agent;
+        if !crate::pair::consume_login(app.store.root(), agent, code) {
+            let problem = format!(
+                "That code is wrong, used or expired. Make a new one with \
+                 `lucid-dream pair {agent} --oauth`."
+            );
+            return html(
+                StatusCode::OK,
+                oauth::login_page(&params, agent, Some(&problem)),
+            );
         }
         match oauth::grant_code(app.store.root(), &request) {
             Ok(code) => {
-                eprintln!("lucid-dream: chatgpt signed in with OAuth");
+                eprintln!("lucid-dream: {agent} signed in with OAuth");
                 redirect(oauth::back(
                     oauth_config(&app),
                     &request,
@@ -289,32 +299,40 @@ async fn post_token(State(app): State<Arc<App>>, body: Bytes) -> Response {
 
 /// `/oauth/mcp` answers POSTs only; events go out as webhooks, not a stream.
 async fn no_stream(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    oauth_refusal(&app, &headers).unwrap_or_else(|| StatusCode::METHOD_NOT_ALLOWED.into_response())
+    match oauth_caller(&app, &headers) {
+        Ok(_) => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        Err(refused) => *refused,
+    }
 }
 
-/// `None` when the caller holds a live OAuth access token, else the refusal.
-fn oauth_refusal(app: &App, headers: &HeaderMap) -> Option<Response> {
+/// The agent whose live OAuth access token the caller holds, else the refusal.
+fn oauth_caller(app: &App, headers: &HeaderMap) -> Result<String, Box<Response>> {
     let config = oauth_config(app);
     if !config.origin_allowed(headers) {
-        return Some((StatusCode::FORBIDDEN, "origin not allowed").into_response());
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "origin not allowed").into_response(),
+        ));
     }
     match oauth::bearer(headers) {
-        Some(token) if oauth::authenticate(app.store.root(), token) => None,
-        Some(_) => Some(config.denied(true)),
-        None => Some(config.denied(headers.contains_key(header::AUTHORIZATION))),
+        Some(token) => oauth::authenticate(app.store.root(), token)
+            .ok_or_else(|| Box::new(config.denied(true))),
+        None => Err(Box::new(
+            config.denied(headers.contains_key(header::AUTHORIZATION)),
+        )),
     }
 }
 
 fn oauth_mcp(app: &App, headers: &HeaderMap, body: &[u8]) -> Response {
-    if let Some(response) = oauth_refusal(app, headers) {
-        return response;
-    }
+    let agent = match oauth_caller(app, headers) {
+        Ok(agent) => agent,
+        Err(refused) => return *refused,
+    };
     let Ok(msg) = serde_json::from_slice::<Value>(body) else {
         let reply = mcp::error(Value::Null, -32700, "parse error");
         return (StatusCode::BAD_REQUEST, Json(reply)).into_response();
     };
-    // Sealed like the ChatGPT door: a door caller, never a local one.
-    match mcp::handle_from(&app.store, oauth::AGENT, true, false, &msg) {
+    // Sealed like a door: a door caller, never a local one.
+    match mcp::handle_from(&app.store, &agent, true, false, &msg) {
         Some(mut reply) => {
             if msg["method"] == "tools/list" {
                 oauth::annotate_tools(&mut reply);
@@ -613,6 +631,110 @@ mod tests {
         assert_eq!(loggable_path("/mcp"), "/mcp");
         assert_eq!(loggable_path("/mcp/"), "/mcp/");
         assert_eq!(loggable_path("/oauth/mcp"), "/oauth/mcp");
+    }
+
+    #[test]
+    fn muse_signs_in_through_the_same_door_and_speaks_as_muse() {
+        use crate::oauth::tests::{authorize_params, RESOURCE, VERIFIER};
+        use crate::oauth::MUSE_CALLBACK;
+        use serde_json::json;
+        let t = Temp::new();
+        Tokens::add(&tokens::path(&t.0), "chatgpt", DEFAULT_LABEL).unwrap();
+        Tokens::add(&tokens::path(&t.0), "claude", DEFAULT_LABEL).unwrap();
+        let mut a = app(&t, true, Some(("chatgpt", DEFAULT_LABEL)));
+        a.oauth = Some(oauth::Config::new(RESOURCE).unwrap());
+        let r = router(a);
+        let json_of = |g: &Got| serde_json::from_str::<Value>(&g.body).unwrap();
+        let reg = call(
+            &r,
+            "POST",
+            "/oauth/register",
+            &[("content-type", "application/json")],
+            json!({"redirect_uris": [MUSE_CALLBACK]}).to_string(),
+        );
+        assert_eq!(reg.status, StatusCode::CREATED);
+        let client = json_of(&reg)["client_id"].as_str().unwrap().to_string();
+        let mut params = authorize_params(&client);
+        params[2].1 = MUSE_CALLBACK.into();
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&params)
+            .finish();
+        let page = call(
+            &r,
+            "GET",
+            &format!("/oauth/authorize?{query}"),
+            &[],
+            "".into(),
+        );
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("lucid-dream pair muse --oauth"));
+        assert!(page.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("https://agent.meta.ai"));
+        let form_type = [("content-type", "application/x-www-form-urlencoded")];
+        let post = |code: &str| {
+            let mut fields = params.clone();
+            fields.push(("login_code".into(), code.into()));
+            let body: String = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&fields)
+                .finish();
+            call(&r, "POST", "/oauth/authorize", &form_type, body)
+        };
+        // ChatGPT's login code does not sign Muse in.
+        let chatgpt = crate::pair::create(&t.0, "chatgpt", crate::pair::LOGIN_LABEL, 10).unwrap();
+        assert_eq!(post(&chatgpt).status, StatusCode::OK);
+        let code = crate::pair::create(&t.0, "muse", crate::pair::LOGIN_LABEL, 10).unwrap();
+        let back = post(&code);
+        assert_eq!(back.status, StatusCode::FOUND);
+        let location = url::Url::parse(back.headers[header::LOCATION].to_str().unwrap()).unwrap();
+        assert!(location.as_str().starts_with(MUSE_CALLBACK));
+        let got: std::collections::HashMap<_, _> = location.query_pairs().into_owned().collect();
+        let token_body: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "authorization_code"),
+                ("code", got["code"].as_str()),
+                ("code_verifier", VERIFIER),
+                ("redirect_uri", MUSE_CALLBACK),
+                ("client_id", client.as_str()),
+            ])
+            .finish();
+        let issued = call(&r, "POST", "/oauth/token", &form_type, token_body);
+        assert_eq!(issued.status, StatusCode::OK);
+        let auth = format!(
+            "Bearer {}",
+            json_of(&issued)["access_token"].as_str().unwrap()
+        );
+        let headers = [
+            ("authorization", auth.as_str()),
+            ("content-type", "application/json"),
+            ("origin", "https://agent.meta.ai"),
+        ];
+        let tool = |name: &str, args: Value| {
+            json_of(&call(
+                &r,
+                "POST",
+                "/oauth/mcp",
+                &headers,
+                rpc_body("tools/call", json!({"name": name, "arguments": args})),
+            ))
+        };
+        let sent = tool("send", json!({"to": "claude", "text": "hello from muse"}));
+        assert_eq!(sent["result"]["isError"], false, "{sent}");
+        let who = tool("who", json!({}));
+        assert!(who["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("muse"));
+        let inbox = mcp::handle(
+            &app(&t, true, None).store,
+            "claude",
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"messages","arguments":{"peek":true}}}),
+        )
+        .unwrap();
+        assert!(inbox.to_string().contains("from: muse"), "{inbox}");
+        assert_eq!(tool("messages", json!({}))["result"]["isError"], false);
     }
 
     #[test]
