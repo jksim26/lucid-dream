@@ -64,6 +64,29 @@ impl Utc {
         )
     }
 
+    /// Seconds since 1970 for a `compact()` stamp, e.g. 20261111T070000Z.
+    pub fn parse_compact(stamp: &str) -> Option<i64> {
+        let b = stamp.as_bytes();
+        if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+            return None;
+        }
+        let num = |r: std::ops::Range<usize>| stamp.get(r)?.parse::<i64>().ok();
+        let (y, m, d) = (num(0..4)?, num(4..6)?, num(6..8)?);
+        let (hh, mm, ss) = (num(9..11)?, num(11..13)?, num(13..15)?);
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+            return None;
+        }
+        // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+    }
+
     /// 20261111T070000Z, safe in a file name
     pub fn compact(&self) -> String {
         format!(

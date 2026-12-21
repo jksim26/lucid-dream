@@ -100,6 +100,8 @@ pub fn handle_from(
     };
     let id = id?;
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    // Any request is a sign of life; a tool call may also name its session.
+    crate::roster::note_call(store, who, method, &params);
     let result = match method {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
@@ -322,86 +324,41 @@ fn tools() -> Value {
     ])
 }
 
-/// Every agent that can log in, how it gets its messages, and its sessions.
+/// Every agent that can log in and every session active in the last three
+/// days, grouped and marked working or idle: see `roster`.
 pub fn who_is_around(store: &Store, me: &str) -> String {
     let tokens = Tokens::load(&tokens::path(store.root())).ok();
-    let mut agents: Vec<String> = tokens
+    let agents: Vec<String> = tokens
         .iter()
         .flat_map(|t| t.agents())
         .map(str::to_string)
         .collect();
-    let hooks = webhook::load(&webhook::path(store.root()));
-    let trusted = trust::load(&trust::path(store.root()));
     let now = unix_now();
-    // Live MCP Events subscriptions, per agent: these wake their agent too.
+    let mut doorbells: std::collections::BTreeMap<String, crate::roster::Doorbell> =
+        Default::default();
+    for agent in webhook::load(&webhook::path(store.root())).keys() {
+        doorbells.insert(agent.clone(), crate::roster::Doorbell::Webhook);
+    }
+    // A live MCP Events subscription wakes its agent too, and says more.
     let mut subscribed: std::collections::BTreeMap<String, usize> = Default::default();
     for sub in events::load(store.root()).unwrap_or_default() {
         if sub.expires.is_none_or(|t| t > now) {
             *subscribed.entry(sub.agent).or_default() += 1;
         }
     }
-    let sessions = store.who(now);
-    for name in sessions
-        .iter()
-        .map(|p| &p.agent)
-        .chain(hooks.keys())
-        .chain(subscribed.keys())
-        .chain(trusted.iter())
-    {
-        if !agents.contains(name) {
-            agents.push(name.clone());
-        }
+    for (agent, n) in subscribed {
+        doorbells.insert(agent, crate::roster::Doorbell::Events(n));
     }
-    if agents.is_empty() {
-        return "no agents have checked in yet".to_string();
-    }
-    let mut out = String::from(
-        "Agents on this memory server. Send with `send`. With no `session`, one session of that agent gets the message; name one (\"3\"), several (\"1,3\") or \"all\" to choose.\n",
-    );
-    for agent in agents {
-        let you = if agent == me { " (you)" } else { "" };
-        let how = match (hooks.contains_key(&agent), subscribed.get(&agent)) {
-            (_, Some(n)) => format!(
-                "woken by MCP Events when a message arrives ({n} subscription{})",
-                if *n == 1 { "" } else { "s" }
-            ),
-            (true, None) => "woken by webhook when a message arrives".to_string(),
-            (false, None) => "reads messages when it next looks".to_string(),
-        };
-        let carries = if trusted.contains(&agent) {
-            "; trusted messenger for the user"
-        } else {
-            ""
-        };
-        out.push_str(&format!("\n{agent}{you}: {how}{carries}\n"));
-        for p in sessions.iter().filter(|p| p.agent == agent) {
-            let state = if p.live {
-                "listening now, a message arrives within seconds".to_string()
-            } else {
-                let minutes = (now - p.at).max(0) / 60;
-                let ago = match minutes {
-                    0..=119 => format!("{minutes} min"),
-                    120..=2879 => format!("{} hours", minutes / 60),
-                    _ => format!("{} days", minutes / 1440),
-                };
-                format!("not listening, last seen {ago} ago")
-            };
-            let state = if crate::cloud::command().is_some() && crate::cloud::is_cloud_id(&p.id) {
-                format!("{state}; a cloud session, woken when a message names it")
-            } else {
-                state
-            };
-            let about = match p.title.as_str() {
-                "" => String::new(),
-                title => format!(" \"{title}\""),
-            };
-            out.push_str(&format!(
-                "  #{}{about} on {} ({}): {state}\n",
-                p.session, p.device, p.project
-            ));
-        }
-    }
-    out
+    let inputs = crate::roster::Inputs {
+        me,
+        agents,
+        doorbells,
+        trusted: trust::load(&trust::path(store.root()))
+            .into_iter()
+            .collect(),
+        cloud_wake: crate::cloud::command().is_some(),
+    };
+    crate::roster::render(store, inputs, now)
 }
 
 /// The rules of `lessons.md` as a block for the index reply; empty when there
@@ -818,8 +775,7 @@ mod tests {
         let ok = rpc("events/subscribe", events::tests::sub_params(&url), false);
         assert!(ok["result"]["id"].as_str().unwrap().starts_with("sub_"));
         events::tests::wait(&rx);
-        assert!(who_is_around(&s, "grok")
-            .contains("claude: woken by MCP Events when a message arrives (1 subscription)"));
+        assert!(who_is_around(&s, "grok").contains("; woken by MCP Events (1 subscription)"));
         // Through a door a local callback is refused, and the reply has no address.
         let refused = rpc("events/subscribe", events::tests::sub_params(&url), true);
         assert_eq!(refused["error"]["code"], -32602);
@@ -1181,10 +1137,9 @@ mod tests {
         let args = json!({ "peek": true, "session": "1" });
 
         let who = call(&s, "grok", "who", json!({}));
-        assert!(
-            text(&who).contains("#1 \"Stops review\" on mac-neo (/Users/x/trading): listening now")
-        );
-        assert!(text(&who).contains("#2 on mac-neo (/Users/x/trading): not listening"));
+        assert!(text(&who)
+            .contains("claude #1 \"Stops review\" on mac-neo (/Users/x/trading): listening now"));
+        assert!(text(&who).contains("claude #2 on mac-neo (/Users/x/trading): working"));
 
         let sent = call(
             &s,
