@@ -188,6 +188,16 @@ fn live(sub: &Subscription, now: i64) -> bool {
     sub.expires.is_none_or(|t| t > now)
 }
 
+/// The agents with a live subscription. A file that cannot be read has none.
+pub fn subscribed(root: &Path, now: i64) -> Vec<String> {
+    load(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| live(s, now))
+        .map(|s| s.agent)
+        .collect()
+}
+
 // ---- signing (Standard Webhooks) ----------------------------------------
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {

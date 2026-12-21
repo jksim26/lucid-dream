@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::events;
+use crate::oauth;
 use crate::store::{
     lesson_rules, Audience, Log, Note, NoteKind, Presence, Remembered, Store, StoreError, EVERYONE,
     INDEX, LESSONS, MAX_RULES_CHARS,
@@ -547,12 +548,20 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
             let to = required("to")?;
             let body = required("text")?;
             // With tokens issued, a recipient must be an agent that can actually log in
-            // or be woken by a configured webhook (such as a local `--stdio` agent).
+            // (by token or OAuth), be woken by a configured webhook (such as a local
+            // `--stdio` agent) or hold a live events subscription.
             let mut known: Vec<String> = Tokens::load(&tokens::path(store.root()))
                 .map(|t| t.agents().map(str::to_string).collect())
                 .unwrap_or_default();
             if !known.is_empty() {
-                for agent in webhook::load(&webhook::path(store.root())).into_keys() {
+                let mut also: Vec<String> = webhook::load(&webhook::path(store.root()))
+                    .into_keys()
+                    .collect();
+                also.extend(events::subscribed(store.root(), unix_now()));
+                if oauth::signed_in(store.root()) {
+                    also.push(oauth::AGENT.to_string());
+                }
+                for agent in also {
                     if !known.contains(&agent) {
                         known.push(agent);
                     }
@@ -1452,5 +1461,35 @@ mod tests {
         assert!(text(&sent).contains("woke messenger"));
         let delivery = events::tests::wait(&rx);
         assert!(delivery.body.contains("\"to\":\"messenger\""));
+    }
+
+    #[test]
+    fn an_oauth_grant_or_a_live_subscription_makes_a_recipient_known() {
+        let t = Temp::new();
+        let s = t.store();
+        Tokens::add(&tokens::path(&t.0), "codex", tokens::DEFAULT_LABEL).unwrap();
+        let send = |to: &str| call(&s, "claude", "send", json!({ "to": to, "text": "hi" }));
+
+        // ChatGPT signed in by OAuth, with no bearer token of its own.
+        assert_eq!(send("chatgpt")["isError"], true);
+        crate::oauth::tests::sign_in(&t.0);
+        assert_eq!(send("chatgpt")["isError"], false);
+        crate::oauth::revoke(&t.0).unwrap();
+        assert_eq!(send("chatgpt")["isError"], true);
+
+        // An agent with only an events subscription; an expired one does not count.
+        let sub = |agent: &str, expires: i64| {
+            json!({ "id": agent, "agent": agent, "event": "message.new",
+                    "url": "https://example.com/hook", "secret": "s",
+                    "expires": expires, "local_ok": false, "rev": "1" })
+        };
+        fs::create_dir_all(events::dir(&t.0)).unwrap();
+        fs::write(
+            events::dir(&t.0).join("subscriptions.json"),
+            json!([sub("pager", unix_now() + 3600), sub("gone", unix_now() - 1)]).to_string(),
+        )
+        .unwrap();
+        assert_eq!(send("pager")["isError"], false);
+        assert_eq!(send("gone")["isError"], true);
     }
 }
