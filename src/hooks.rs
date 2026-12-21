@@ -245,7 +245,7 @@ pub fn session_start(client: &Client, input: &str) -> Result<(), String> {
     let messages = client
         .call("messages", ask)
         .ok()
-        .filter(|messages| messages != "no new messages");
+        .filter(|messages| !messages.starts_with("no new messages"));
     print!(
         "{}",
         start_text(&reply, number.as_deref(), messages.as_deref(), START_BUDGET)

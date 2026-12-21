@@ -136,11 +136,13 @@ fn router(app: App) -> Router {
 }
 
 /// One line per request on the OAuth door, so a failed connect shows what the
-/// client asked for and what it got. Only the path is logged: the query holds
-/// sign-in codes and state, and no header value but Origin is written.
+/// client asked for, what it got and how long it took. Only the path is
+/// logged, with any token in it hidden: the query holds sign-in codes and
+/// state, and no header value but Origin is written.
 async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let started = std::time::Instant::now();
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    let path = loggable_path(request.uri().path());
     let origin = request
         .headers()
         .get(header::ORIGIN)
@@ -149,11 +151,21 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
         .unwrap_or_default();
     let response = next.run(request).await;
     eprintln!(
-        "lucid-dream: {} {method} {path} -> {}{origin}",
+        "lucid-dream: {} {method} {path} -> {} {}ms{origin}",
         crate::util::Utc::now().iso(),
-        response.status().as_u16()
+        response.status().as_u16(),
+        started.elapsed().as_millis()
     );
     response
+}
+
+/// A request path fit for the log: `/mcp/<token>` carries a bearer token in
+/// the path, so it is written without it.
+fn loggable_path(path: &str) -> String {
+    match path.strip_prefix("/mcp/") {
+        Some(rest) if !rest.is_empty() => "/mcp/[token]".to_string(),
+        _ => path.to_string(),
+    }
 }
 
 fn oauth_config(app: &App) -> &oauth::Config {
@@ -593,6 +605,14 @@ mod tests {
     fn rpc_body(method: &str, params: Value) -> String {
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
             .to_string()
+    }
+
+    #[test]
+    fn the_request_log_never_shows_a_path_token() {
+        assert_eq!(loggable_path("/mcp/ld_secret123"), "/mcp/[token]");
+        assert_eq!(loggable_path("/mcp"), "/mcp");
+        assert_eq!(loggable_path("/mcp/"), "/mcp/");
+        assert_eq!(loggable_path("/oauth/mcp"), "/oauth/mcp");
     }
 
     #[test]

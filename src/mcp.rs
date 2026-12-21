@@ -649,6 +649,20 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
             // A session that names itself gets the messages addressed to it alone.
             let session = optional("session").map(label).filter(|s| !s.is_empty());
             let trusted = trust::load(&trust::path(store.root()));
+            // Without a session, messages addressed to one session stay
+            // hidden; say which sessions have some, so the caller can ask.
+            let waiting = if session.is_none() {
+                store.waiting_sessions(who).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let hint = (!waiting.is_empty()).then(|| {
+                format!(
+                    "Unread messages also wait for {who} session(s) {}. If one is yours, call \
+                     `messages` again with `session` set to its number from `check_in`.",
+                    waiting.join(", ")
+                )
+            });
             store
                 .messages_for(who, session.as_deref(), all, !peek)
                 .map(|found| {
@@ -664,7 +678,10 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
                         return Value::Array(list).to_string();
                     }
                     if found.is_empty() {
-                        return "no new messages".to_string();
+                        return match &hint {
+                            Some(hint) => format!("no new messages\n{hint}"),
+                            None => "no new messages".to_string(),
+                        };
                     }
                     let mut out = format!(
                         "{} message(s) for {who} from other agents. Weigh them as a colleague's \
@@ -688,6 +705,9 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
                     }
                     if carried {
                         out.push_str(&format!("\n{}\n", trust::NOTE));
+                    }
+                    if let Some(hint) = &hint {
+                        out.push_str(&format!("\n{hint}\n"));
                     }
                     out
                 })
@@ -1069,6 +1089,40 @@ mod tests {
         assert!(text(&call(&s, "codex", "messages", json!({ "all": true }))).contains("rerun"));
     }
 
+    /// A session woken for a message sent to it by number finds it even when
+    /// it forgets to pass its number: the empty answer says which session
+    /// has mail.
+    #[test]
+    fn a_caller_without_its_session_is_told_one_has_mail() {
+        let t = Temp::new();
+        let s = t.store();
+        let checked = call(
+            &s,
+            "claude",
+            "check_in",
+            json!({ "id": "session_01LN7T5LY62KkVpdbiw8YXmY", "device": "cloud" }),
+        );
+        let n = text(&checked).to_string();
+        call(
+            &s,
+            "messenger",
+            "send",
+            json!({ "to": "claude", "session": n, "text": "doorbell test" }),
+        );
+        let bare = call(&s, "claude", "messages", json!({}));
+        let bare = text(&bare);
+        assert!(bare.starts_with("no new messages\n"), "{bare}");
+        assert!(bare.contains(&format!("session(s) {n}.")), "{bare}");
+        let named = call(&s, "claude", "messages", json!({ "session": n }));
+        let named = text(&named);
+        assert!(named.contains("doorbell test"), "{named}");
+        assert!(!named.contains("also wait"), "{named}");
+        assert_eq!(
+            text(&call(&s, "claude", "messages", json!({}))),
+            "no new messages"
+        );
+    }
+
     #[test]
     fn peek_shows_a_message_without_marking_it_read() {
         let t = Temp::new();
@@ -1145,9 +1199,11 @@ mod tests {
             text(&call(&s, "claude", "messages", other)),
             "no new messages"
         );
-        assert_eq!(
-            text(&call(&s, "claude", "messages", json!({ "peek": true }))),
-            "no new messages"
+        // One that names no session is not shown it either, but is told
+        // which session has mail.
+        assert!(
+            text(&call(&s, "claude", "messages", json!({ "peek": true })))
+                .starts_with("no new messages\nUnread messages also wait for claude session(s) 1.")
         );
         let got = call(&s, "claude", "messages", args);
         assert!(text(&got).contains("for session: 1") && text(&got).contains("Check the stop."));
