@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.26.1 (2026-12-21)
+
+- `send` is safe to retry. A call whose answer is lost on the way back
+  (seen as "Bad Gateway" through Tailscale Funnel) may still have stored the
+  message. The same text from the same sender and session, to the same
+  recipient, sessions and `re`, within 10 minutes, now returns the message
+  already stored ("already sent to ...") and rings nobody again. `remember`
+  already stored a repeated statement once.
+
 ## 0.26.0 (2026-12-21)
 
 - `who` is now a roster. It groups what it lists as AI agents (agents

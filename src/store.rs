@@ -951,7 +951,14 @@ pub struct Sent {
     pub path: String,
     pub sessions: Vec<String>,
     pub picked: bool,
+    /// The same message was already stored moments ago, by a call whose
+    /// answer the sender never got; nothing new was stored or rung.
+    pub repeated: bool,
 }
+
+/// A send repeated within this long, word for word to the same recipient, is
+/// the same message: a retry after a lost answer, not a second message.
+const SAME_SEND_SECS: i64 = 10 * 60;
 
 /// A session that has announced itself: which agent, what it calls itself,
 /// where it runs, and whether it is listening for messages right now.
@@ -1084,6 +1091,12 @@ impl Store {
             }
         }
         let text = check_text(text)?;
+        let hash = &sha256_hex(text.as_bytes())[..8];
+        if let Some(earlier) =
+            self.same_send(from, from_session, to, &audience, hash, text, re, now)
+        {
+            return Ok(earlier);
+        }
         let (sessions, picked) = match audience {
             Audience::Every => (Vec::new(), false),
             Audience::Sessions(sessions) => (sessions, false),
@@ -1094,7 +1107,6 @@ impl Store {
                 None => (Vec::new(), false),
             },
         };
-        let hash = &sha256_hex(text.as_bytes())[..8];
         let mut body = format!("---\nfrom: {from}\nto: {to}\nat: {}\n", now.iso());
         if let Some(re) = re.map(field).filter(|v| !v.is_empty()) {
             body.push_str(&format!("re: {re}\n"));
@@ -1121,7 +1133,86 @@ impl Store {
             path: rel,
             sessions,
             picked,
+            repeated: false,
         })
+    }
+
+    /// The message this send repeats, if the same sender sent the same text
+    /// to the same recipient, about the same thing and for the same sessions,
+    /// in the last few minutes. A call whose answer was lost in transit can
+    /// then be retried without the message arriving twice.
+    #[allow(clippy::too_many_arguments)]
+    fn same_send(
+        &self,
+        from: &str,
+        from_session: Option<&str>,
+        to: &str,
+        audience: &Audience,
+        hash: &str,
+        text: &str,
+        re: Option<&str>,
+        now: &Utc,
+    ) -> Option<Sent> {
+        let now_secs = Utc::parse_compact(&now.compact())?;
+        let suffix = format!("-{from}-{hash}.md");
+        let days: std::collections::BTreeSet<String> = [now_secs, now_secs - SAME_SEND_SECS]
+            .into_iter()
+            .map(|t| Utc::from_unix(t).date())
+            .collect();
+        let wanted_re = re.map(field).filter(|v| !v.is_empty());
+        let mine = from_session.map(label).filter(|v| !v.is_empty());
+        let mut found = None;
+        for day in days {
+            let dir = self.root.join("messages").join(&day);
+            for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let Some(stamp) = name.strip_suffix(&suffix) else {
+                    continue;
+                };
+                let Some(at) = Utc::parse_compact(stamp) else {
+                    continue;
+                };
+                if !(0..=SAME_SEND_SECS).contains(&(now_secs - at)) {
+                    continue;
+                }
+                let rel = format!("messages/{day}/{name}");
+                let Some(m) = fs::read_to_string(file.path())
+                    .ok()
+                    .and_then(|b| parse_message(rel.clone(), &b))
+                else {
+                    continue;
+                };
+                let sessions: Vec<String> = m
+                    .session
+                    .as_deref()
+                    .map(|s| s.split(',').map(str::to_string).collect())
+                    .unwrap_or_default();
+                let same_audience = match audience {
+                    Audience::Every => m.session.is_none(),
+                    Audience::Sessions(asked) => *asked == sessions,
+                    // The server chose last time; it would choose alike now.
+                    Audience::Pick => true,
+                };
+                if m.to == to
+                    && m.text == text.trim()
+                    && m.re.as_deref().map(field) == wanted_re
+                    && m.from_session == mine
+                    && same_audience
+                    && found.as_ref().is_none_or(|(t, _)| at > *t)
+                {
+                    found = Some((
+                        at,
+                        Sent {
+                            path: rel,
+                            sessions,
+                            picked: m.picked,
+                            repeated: true,
+                        },
+                    ));
+                }
+            }
+        }
+        found.map(|(_, sent)| sent)
     }
 
     /// The file that changes whenever a message is sent.
@@ -1427,6 +1518,66 @@ impl Store {
 mod message_tests {
     use super::tests::Temp;
     use super::*;
+
+    /// A send whose answer was lost can be retried: the same words to the
+    /// same recipient within minutes are the same message, stored once.
+    #[test]
+    fn a_retried_send_is_stored_once() {
+        let t = Temp::new();
+        let s = t.store();
+        let at = |secs: i64| Utc::from_unix(1_797_818_700 + secs);
+        let send = |to: &str, audience: Audience, text: &str, re: Option<&str>, secs: i64| {
+            s.send_for("claude", Some("17"), to, audience, text, re, &at(secs))
+                .unwrap()
+        };
+        let first = send("messenger", Audience::Every, "Deploy 0.26.0.", None, 0);
+        assert!(!first.repeated);
+        let again = send("messenger", Audience::Every, "Deploy 0.26.0.", None, 90);
+        assert!(again.repeated);
+        assert_eq!(again.path, first.path);
+        assert_eq!(s.messages("messenger", true, false).unwrap().len(), 1);
+
+        // Anything different is a message of its own.
+        for other in [
+            send("messenger", Audience::Every, "Deploy 0.26.1.", None, 100),
+            send("chatgpt", Audience::Every, "Deploy 0.26.0.", None, 100),
+            send(
+                "messenger",
+                Audience::Sessions(vec!["8".into()]),
+                "Deploy 0.26.0.",
+                None,
+                100,
+            ),
+            send(
+                "messenger",
+                Audience::Every,
+                "Deploy 0.26.0.",
+                Some("messages/x.md"),
+                100,
+            ),
+            send(
+                "messenger",
+                Audience::Every,
+                "Deploy 0.26.0.",
+                None,
+                11 * 60,
+            ),
+        ] {
+            assert!(!other.repeated, "{}", other.path);
+        }
+        let other_session = s
+            .send_for(
+                "claude",
+                Some("2"),
+                "messenger",
+                Audience::Every,
+                "Deploy 0.26.0.",
+                None,
+                &at(120),
+            )
+            .unwrap();
+        assert!(!other_session.repeated);
+    }
 
     #[test]
     fn a_message_waits_for_its_recipient_and_is_delivered_once() {

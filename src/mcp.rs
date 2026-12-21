@@ -260,7 +260,7 @@ fn tools() -> Value {
         },
         {
             "name": "send",
-            "description": "Leave a message for another of the user's agents. It is delivered at the start of that agent's next session, on any device. Write it so it stands on its own: the reader has none of your context. Use `remember` instead for facts every agent should keep.",
+            "description": "Leave a message for another of the user's agents. It is delivered at the start of that agent's next session, on any device. Write it so it stands on its own: the reader has none of your context. Use `remember` instead for facts every agent should keep. Safe to retry: the same text to the same recipient within 10 minutes is stored and delivered once.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -584,6 +584,13 @@ fn call_tool(store: &Store, who: &str, door: bool, params: &Value) -> Result<Val
                             ),
                             (list, _) => format!("{to} (session {})", list.join(", ")),
                         };
+                        if sent.repeated {
+                            return format!(
+                                "already sent to {whom}: {} (this repeats it word for word \
+                                 within minutes, so it was not stored or rung again)",
+                                sent.path
+                            );
+                        }
                         // Wake recipients that have a webhook; others read it when they next look.
                         let mut woken = webhook::nudge(store.root(), &to, who);
                         // Claude cloud sessions are woken by session, not by agent.
@@ -1076,6 +1083,24 @@ mod tests {
         assert_eq!(
             text(&call(&s, "claude", "messages", json!({}))),
             "no new messages"
+        );
+    }
+
+    #[test]
+    fn a_retried_send_says_it_was_already_sent() {
+        let t = Temp::new();
+        let s = t.store();
+        let args = json!({ "to": "codex", "text": "Please rerun the migration." });
+        let first = call(&s, "claude", "send", args.clone());
+        assert!(text(&first).starts_with("sent to codex: messages/"));
+        let again = call(&s, "claude", "send", args);
+        let path = text(&first).trim_start_matches("sent to codex: ");
+        assert_eq!(
+            text(&again),
+            format!(
+                "already sent to codex: {path} (this repeats it word for word within minutes, \
+                 so it was not stored or rung again)"
+            )
         );
     }
 
