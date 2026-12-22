@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.27.2 (2026-12-22)
+
+- Running the tests no longer wakes a real Claude cloud session. On a machine
+  with `LUCID_CLOUD_WAKE` set, `cargo test` ran that command for a session id
+  written in a test, telling the session it had mail for "session 1". Tests
+  now ignore the variable, and the ids in them are made up.
+
 ## 0.27.1 (2026-12-22)
 
 - The OAuth door's log line names the agent and the step: sign-in or refresh
