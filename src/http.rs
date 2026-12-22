@@ -155,21 +155,6 @@ fn log_word(word: &Value) -> String {
         .collect()
 }
 
-/// Logs a request whose client went away before it was answered; without
-/// this it would leave no line at all.
-struct Unanswered(Option<String>);
-
-impl Drop for Unanswered {
-    fn drop(&mut self) {
-        if let Some(request) = self.0.take() {
-            eprintln!(
-                "lucid-dream: {} {request} -> client left before the answer",
-                crate::util::Utc::now().iso()
-            );
-        }
-    }
-}
-
 /// One line per request on the OAuth door, so a failed connect shows what the
 /// client asked for, what it got and how long it took. Only the path is
 /// logged, with any token in it hidden: the query holds sign-in codes and
@@ -184,9 +169,7 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
         .and_then(|o| o.to_str().ok())
         .map(|o| format!(" origin={o}"))
         .unwrap_or_default();
-    let mut unanswered = Unanswered(Some(format!("{method} {path}")));
     let response = next.run(request).await;
-    unanswered.0 = None;
     let note = response
         .extensions()
         .get::<LogNote>()

@@ -4,8 +4,7 @@
 
 - The OAuth door's log line names the agent and the step: sign-in or refresh
   at `/oauth/token`, the MCP method and tool at `/oauth/mcp`, and why one was
-  refused. A request whose client left before the answer is logged too. No
-  token, argument or answer is written.
+  refused. No token, argument or answer is written.
 
 ## 0.27.0 (2026-12-22)
 
