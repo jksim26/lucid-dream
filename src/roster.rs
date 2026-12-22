@@ -180,7 +180,7 @@ pub fn is_bare(p: &Presence) -> bool {
     p.device.trim().is_empty() && p.project.trim().is_empty()
 }
 
-pub fn is_cloud(p: &Presence) -> bool {
+fn is_cloud(p: &Presence) -> bool {
     crate::cloud::is_cloud_id(&p.id) || p.device.contains("cloud")
 }
 

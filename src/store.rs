@@ -1142,20 +1142,23 @@ impl Store {
     /// again at each reading for a session the server chose, because that
     /// session may have ended and its number gone to another.
     fn wanted(&self, m: &Message, around: &[Around]) -> Vec<String> {
-        let Some(session) = &m.session else {
-            return Vec::new();
+        let named: Vec<String> = match &m.session {
+            Some(session) => session.split(',').map(str::to_string).collect(),
+            None => return Vec::new(),
         };
-        if !m.picked {
-            return session.split(',').map(str::to_string).collect();
-        }
+        let is_around = |n: &String| around.iter().any(|a| a.presence.session == *n);
         match self.reply(&m.to, m.re.as_deref()) {
-            Reply::To(_, key) => {
-                let holder = around.iter().find(|a| Some(&a.key) == key.as_ref());
-                vec![holder.map_or(UNASSIGNED.into(), |a| a.presence.session.clone())]
+            // Also when the sender named the number it was asked from, as a
+            // process of an older version stores it.
+            Reply::To(asked, key)
+                if m.picked || (named.len() == 1 && named.first() == asked.as_ref()) =>
+            {
+                let asker = around.iter().find(|a| Some(&a.key) == key.as_ref());
+                vec![asker.map_or(UNASSIGNED.into(), |a| a.presence.session.clone())]
             }
             // A picked session that has ended: the message is anyone's.
-            Reply::New if !around.iter().any(|a| a.presence.session == *session) => Vec::new(),
-            Reply::New => vec![session.clone()],
+            Reply::New if m.picked && !named.iter().any(is_around) => Vec::new(),
+            _ => named,
         }
     }
 
@@ -1172,7 +1175,7 @@ impl Store {
             .filter(|p| wanted.is_empty() || wanted.contains(&p.session));
         if to.clone().any(|p| p.live) {
             Reach::Listening
-        } else if !wanted.is_empty() && to.any(crate::roster::is_cloud) {
+        } else if !wanted.is_empty() && to.any(|p| crate::cloud::is_cloud_id(&p.id)) {
             Reach::Cloud
         } else if open_reply || wanted.iter().any(|w| w == UNASSIGNED) {
             Reach::Unassigned
@@ -1385,7 +1388,7 @@ impl Store {
                     Audience::Every => m.session.is_none(),
                     Audience::Sessions(asked) => *asked == sessions,
                     // The server chose last time; it would choose alike now.
-                    Audience::Pick => true,
+                    Audience::Pick => m.picked || m.session.is_none(),
                 };
                 if m.to == to
                     && m.text == text.trim()
@@ -1394,15 +1397,25 @@ impl Store {
                     && same_audience
                     && found.as_ref().is_none_or(|(t, _)| at > *t)
                 {
-                    let held = (sessions == [UNASSIGNED]).then(|| match self.reply(to, re) {
-                        Reply::To(asked, key) => Held::why(asked, key),
-                        Reply::New => Held::Unknown,
-                    });
+                    // A reply is where its asker is now, which may have changed.
+                    let mut held = None;
+                    let sessions = match self.reply(to, re) {
+                        Reply::To(asked, key) if m.picked => {
+                            let wanted = self.wanted(&m, &self.around(to, now_secs));
+                            if wanted == [UNASSIGNED] {
+                                held = Some(Held::why(asked, key));
+                                Vec::new()
+                            } else {
+                                wanted
+                            }
+                        }
+                        _ => sessions,
+                    };
                     found = Some((
                         at,
                         Sent {
                             path: rel,
-                            sessions: if held.is_some() { Vec::new() } else { sessions },
+                            sessions,
                             picked: m.picked,
                             held,
                             repeated: true,
@@ -1498,8 +1511,8 @@ impl Store {
                     None => include_seen || unassigned,
                 };
             if addressed && for_this_session {
-                if unassigned {
-                    message.session = Some(UNASSIGNED.into());
+                if message.picked {
+                    message.session = (!wanted.is_empty()).then(|| wanted.join(","));
                 }
                 found.push((message, was_seen));
             }
@@ -2099,17 +2112,19 @@ mod message_tests {
         let s = t.store();
         assert_eq!(around(&s, "claude", "unrelated", true), "1");
         let asked = ask(&s, None, "question");
-        let old = format!(
-            "---\nfrom: messenger\nto: claude\nat: x\nre: {asked}\nsession: 1\npicked: true\n---\n\nold\n"
-        );
-        s.create(
-            "messages/2026-01-01/20260101T000000Z-messenger-0.md",
-            &old,
-            false,
-        )
-        .unwrap();
-        assert!(unread(&s, Some("1")).is_empty());
-        assert_eq!(unread(&s, None), ["old"]);
+        let numbered = ask(&s, Some("9"), "from a number with no key");
+        for (n, re, chosen) in [
+            (0, &asked, "session: 1\npicked: true"),
+            (1, &numbered, "session: 9"),
+        ] {
+            let old = format!(
+                "---\nfrom: messenger\nto: claude\nat: x\nre: {re}\n{chosen}\n---\n\nold {n}\n"
+            );
+            let path = format!("messages/2026-01-01/20260101T00000{n}Z-messenger-0.md");
+            s.create(&path, &old, false).unwrap();
+        }
+        assert!(unread(&s, Some("1")).is_empty() && unread(&s, Some("9")).is_empty());
+        assert_eq!(unread(&s, None), ["old 0", "old 1"]);
     }
 
     #[test]
@@ -2129,11 +2144,17 @@ mod message_tests {
             assert!(matches!(late.held, Some(Held::Gone(n)) if n == "1"));
             assert!(answer(&s, session, text, &asked).repeated);
         }
+        // A retry of the early one is told how things are now.
+        let again = answer(&s, None, "early", &asked);
+        assert!(again.repeated && matches!(again.held, Some(Held::Gone(n)) if n == "1"));
         assert!(unread(&s, Some("1")).is_empty());
         assert_eq!(reaches(&s), [Reach::Unassigned; 3]);
         // The asker returns, under another number, and finds all three.
         assert_eq!(around(&s, "claude", "asker", false), "2");
-        assert_eq!(unread(&s, Some("2")).len(), 3);
+        let found = s.messages_for("claude", Some("2"), false, false).unwrap();
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|m| m.session.as_deref() == Some("2")));
+        assert_eq!(answer(&s, None, "late", &asked).sessions, ["2"]);
         assert!(unread(&s, Some("1")).is_empty());
     }
 
@@ -2153,6 +2174,34 @@ mod message_tests {
         // Meant for whoever is 1 now: a new message, not a reply.
         assert_eq!(answer(&s, Some("1"), "b", "").sessions, ["1"]);
         assert_eq!(unread(&s, Some("1")), ["b"]);
+    }
+
+    #[test]
+    fn the_same_answer_to_another_session_is_not_the_askers() {
+        let t = Temp::new();
+        let s = t.store();
+        around(&s, "claude", "asker", true);
+        around(&s, "claude", "other", true);
+        let asked = ask(&s, Some("1"), "question");
+        let now = Utc::now();
+        let later = Utc::from_unix(Utc::parse_compact(&now.compact()).unwrap() + 1);
+        let send = |to: &str, at: &Utc| {
+            let to = Audience::parse(Some(to));
+            s.send_for(
+                "messenger",
+                None,
+                "claude",
+                to,
+                "approved",
+                Some(&asked),
+                at,
+            )
+            .unwrap()
+        };
+        assert_eq!(send("2", &now).sessions, ["2"]);
+        let mine = send("1", &later);
+        assert!(!mine.repeated && mine.sessions == ["1"]);
+        assert_eq!(unread(&s, Some("1")), ["approved"]);
     }
 
     #[test]

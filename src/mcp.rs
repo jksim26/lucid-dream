@@ -414,7 +414,7 @@ fn lessons_block(store: &Store) -> String {
 }
 
 /// Why a reply to `to` went to no session, and what its sender can do about
-/// it, when `to` has sessions to choose from.
+/// it; `sessions` says whether `to` has any to choose from.
 fn held_back(why: &Held, to: &str, sessions: bool) -> String {
     let (why, number) = match why {
         Held::Unknown => (
@@ -445,6 +445,10 @@ fn held_back(why: &Held, to: &str, sessions: bool) -> String {
                 " (for whichever session is {n} now, leave out `re`)"
             ));
         }
+    } else {
+        told.push_str(&format!(
+            "; `who` lists no session of {to} to name with `session` instead"
+        ));
     }
     told
 }
@@ -1681,6 +1685,23 @@ mod tests {
         }
         let mine = call(&s, "claude", "messages", json!({ "session": "1" }));
         assert!(text(&mine).starts_with("no new messages\n1 unread reply(ies)"));
+        // An asker that was away gets its reply pushed when it is back.
+        let asker = || call(&s, "claude", "check_in", live("asker"));
+        assert_eq!(text(&asker()), "2");
+        let question = json!({ "to": "messenger", "text": "mine", "from_session": "2" });
+        let sent = call(&s, "claude", "send", question);
+        let asked = text(&sent).split(": ").nth(1).unwrap().to_string();
+        call(
+            &s,
+            "claude",
+            "check_in",
+            json!({ "id": "asker", "left": true }),
+        );
+        let answer = json!({ "to": "claude", "text": "yours", "re": asked });
+        assert!(text(&call(&s, "messenger", "send", answer)).contains("is not around"));
+        asker();
+        let args = json!({ "session": "2", "peek": true, "json": true });
+        assert!(text(&call(&s, "claude", "messages", args)).contains("yours"));
         let any = call(&s, "claude", "messages", json!({}));
         assert!(text(&any).contains("for session: unknown") && text(&any).contains("answer"));
     }
