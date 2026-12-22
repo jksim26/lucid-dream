@@ -415,10 +415,12 @@ fn lessons_block(store: &Store) -> String {
 
 /// Why a reply went to no session, and what its sender can do about it.
 fn held_back(why: &Held) -> String {
-    // With `re`, the old number still means the session that has gone.
+    // With `re`, the old number still means the session that asked.
     let same = match why {
-        Held::Gone(n) => format!(" (for whichever session is {n} now, leave out `re`)"),
-        _ => String::new(),
+        Held::Gone(n) | Held::Unconfirmed(n) => {
+            format!(" (for whichever session is {n} now, leave out `re`)")
+        }
+        Held::Unknown => String::new(),
     };
     let why = match why {
         Held::Unknown => "the message you replied to does not say which session sent it".into(),

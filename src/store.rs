@@ -1243,8 +1243,8 @@ impl Store {
         // it, so it is delivered like any reply, not to whoever has the
         // number now.
         let audience = match (audience, &reply) {
-            (Audience::Sessions(named), Reply::To(Some(asked), Some(_)))
-                if named == [asked.clone()] =>
+            (Audience::Sessions(named), Reply::To(Some(asked), key))
+                if named == [asked.clone()] && (key.is_some() || self.listens(to)) =>
             {
                 Audience::Pick
             }
@@ -2130,6 +2130,24 @@ mod message_tests {
         assert_eq!(around(&s, "claude", "asker", false), "2");
         assert_eq!(unread(&s, Some("2")).len(), 3);
         assert!(unread(&s, Some("1")).is_empty());
+    }
+
+    #[test]
+    fn a_number_without_a_key_is_not_trusted_even_when_the_sender_repeats_it() {
+        let t = Temp::new();
+        let s = t.store();
+        // Session 1 was not around when this was sent, as in a message from
+        // before keys were kept; whoever is 1 now may be another session.
+        let asked = ask(&s, Some("1"), "question");
+        assert_eq!(around(&s, "claude", "next", true), "1");
+        for (session, text) in [(None, "a"), (Some("1"), "b")] {
+            let reply = answer(&s, session, text, &asked);
+            assert!(matches!(reply.held, Some(Held::Unconfirmed(n)) if n == "1"));
+        }
+        assert!(unread(&s, Some("1")).is_empty());
+        // Meant for whoever is 1 now: a new message, not a reply.
+        assert_eq!(answer(&s, Some("1"), "b", "").sessions, ["1"]);
+        assert_eq!(unread(&s, Some("1")), ["b"]);
     }
 
     #[test]
