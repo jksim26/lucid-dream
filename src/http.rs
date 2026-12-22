@@ -135,6 +135,30 @@ fn router(app: App) -> Router {
     router.with_state(Arc::new(app))
 }
 
+/// What a handler adds to its request's log line: the agent and the step,
+/// never a token, an argument or an answer.
+#[derive(Clone)]
+struct LogNote(String);
+
+fn noted(mut response: Response, note: String) -> Response {
+    response.extensions_mut().insert(LogNote(note));
+    response
+}
+
+/// The client's own text made fit for the log: at most `max` characters, and
+/// none that could pass for another field or line.
+fn plain(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "_-/.:".contains(*c))
+        .take(max)
+        .collect()
+}
+
+/// A method, tool or error name for the log.
+fn log_word(word: &Value) -> String {
+    plain(word.as_str().unwrap_or("?"), 40)
+}
+
 /// One line per request on the OAuth door, so a failed connect shows what the
 /// client asked for, what it got and how long it took. Only the path is
 /// logged, with any token in it hidden: the query holds sign-in codes and
@@ -147,11 +171,16 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
         .headers()
         .get(header::ORIGIN)
         .and_then(|o| o.to_str().ok())
-        .map(|o| format!(" origin={o}"))
+        .map(|o| format!(" origin={}", plain(o, 80)))
         .unwrap_or_default();
     let response = next.run(request).await;
+    let note = response
+        .extensions()
+        .get::<LogNote>()
+        .map(|LogNote(note)| format!(" {note}"))
+        .unwrap_or_default();
     eprintln!(
-        "lucid-dream: {} {method} {path} -> {} {}ms{origin}",
+        "lucid-dream: {} {method} {path} -> {} {}ms{origin}{note}",
         crate::util::Utc::now().iso(),
         response.status().as_u16(),
         started.elapsed().as_millis()
@@ -159,13 +188,18 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
     response
 }
 
-/// A request path fit for the log: `/mcp/<token>` carries a bearer token in
-/// the path, so it is written without it.
+/// A request path fit for the log: `/mcp/<token>` and `/pair/<code>` carry a
+/// secret in the path, so they are written without it.
 fn loggable_path(path: &str) -> String {
-    match path.strip_prefix("/mcp/") {
-        Some(rest) if !rest.is_empty() => "/mcp/[token]".to_string(),
-        _ => path.to_string(),
+    for (prefix, shown) in [("/mcp/", "/mcp/[token]"), ("/pair/", "/pair/[code]")] {
+        if path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty())
+        {
+            return shown.to_string();
+        }
     }
+    path.to_string()
 }
 
 fn oauth_config(app: &App) -> &oauth::Config {
@@ -290,11 +324,34 @@ async fn post_authorize(State(app): State<Arc<App>>, body: Bytes) -> Response {
     })
 }
 
-async fn post_token(State(app): State<Arc<App>>, body: Bytes) -> Response {
-    match oauth::token(oauth_config(&app), app.store.root(), &form(&body)) {
-        Ok(tokens) => no_store_json(StatusCode::OK, tokens),
-        Err(error) => no_store_json(StatusCode::BAD_REQUEST, error),
+fn oauth_token(app: &App, body: &[u8]) -> Response {
+    let form = form(body);
+    let step = match form.iter().find(|(k, _)| k == "grant_type") {
+        Some((_, v)) if v == "refresh_token" => "refresh",
+        Some((_, v)) if v == "authorization_code" => "sign-in",
+        _ => "other",
+    };
+    match oauth::token(oauth_config(app), app.store.root(), &form) {
+        Ok(tokens) => {
+            let access = tokens["access_token"].as_str().unwrap_or("");
+            let agent = oauth::authenticate(app.store.root(), access).unwrap_or("?".into());
+            noted(
+                no_store_json(StatusCode::OK, tokens),
+                format!("agent={agent} step={step}"),
+            )
+        }
+        Err(error) => {
+            let why = log_word(&error["error"]);
+            noted(
+                no_store_json(StatusCode::BAD_REQUEST, error),
+                format!("step={step} error={why}"),
+            )
+        }
     }
+}
+
+async fn post_token(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    oauth_token(&app, &body)
 }
 
 /// `/oauth/mcp` answers POSTs only; events go out as webhooks, not a stream.
@@ -314,11 +371,14 @@ fn oauth_caller(app: &App, headers: &HeaderMap) -> Result<String, Box<Response>>
         ));
     }
     match oauth::bearer(headers) {
-        Some(token) => oauth::authenticate(app.store.root(), token)
-            .ok_or_else(|| Box::new(config.denied(true))),
-        None => Err(Box::new(
+        Some(token) => oauth::authenticate(app.store.root(), token).ok_or_else(|| {
+            let note = "error=unknown-or-expired-token";
+            Box::new(noted(config.denied(true), note.into()))
+        }),
+        None => Err(Box::new(noted(
             config.denied(headers.contains_key(header::AUTHORIZATION)),
-        )),
+            "error=no-token".into(),
+        ))),
     }
 }
 
@@ -331,16 +391,24 @@ fn oauth_mcp(app: &App, headers: &HeaderMap, body: &[u8]) -> Response {
         let reply = mcp::error(Value::Null, -32700, "parse error");
         return (StatusCode::BAD_REQUEST, Json(reply)).into_response();
     };
+    let mut note = format!("agent={agent} rpc={}", log_word(&msg["method"]));
+    if msg["method"] == "tools/call" {
+        note.push_str(&format!(" tool={}", log_word(&msg["params"]["name"])));
+    }
     // Sealed like a door: a door caller, never a local one.
-    match mcp::handle_from(&app.store, &agent, true, false, &msg) {
+    let response = match mcp::handle_from(&app.store, &agent, true, false, &msg) {
         Some(mut reply) => {
             if msg["method"] == "tools/list" {
                 oauth::annotate_tools(&mut reply);
             }
+            if reply["error"].is_object() || reply["result"]["isError"] == true {
+                note.push_str(" failed");
+            }
             no_store_json(StatusCode::OK, reply)
         }
         None => StatusCode::ACCEPTED.into_response(),
-    }
+    };
+    noted(response, note)
 }
 
 async fn post_oauth_mcp(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -628,9 +696,71 @@ mod tests {
     #[test]
     fn the_request_log_never_shows_a_path_token() {
         assert_eq!(loggable_path("/mcp/ld_secret123"), "/mcp/[token]");
+        assert_eq!(loggable_path("/pair/LD-AAAAA-BBBBB"), "/pair/[code]");
+        assert_eq!(loggable_path("/pair"), "/pair");
         assert_eq!(loggable_path("/mcp"), "/mcp");
         assert_eq!(loggable_path("/mcp/"), "/mcp/");
         assert_eq!(loggable_path("/oauth/mcp"), "/oauth/mcp");
+    }
+
+    #[test]
+    fn client_text_in_the_log_is_plain_and_short() {
+        assert_eq!(plain("https://chatgpt.com", 80), "https://chatgpt.com");
+        assert_eq!(plain("x agent=muse\n\"y\"", 80), "xagentmusey");
+        assert_eq!(plain(&"a".repeat(500), 80).len(), 80);
+    }
+
+    #[test]
+    fn the_oauth_log_names_the_agent_and_step_but_no_secret_or_content() {
+        use crate::oauth::tests::{sign_in, sign_in_at, RESOURCE};
+        use serde_json::json;
+        let t = Temp::new();
+        let mut a = app(&t, true, Some(("claude", "phone")));
+        a.oauth = Some(oauth::Config::new(RESOURCE).unwrap());
+        let note = |r: &Response| r.extensions().get::<LogNote>().unwrap().0.clone();
+        for (agent, (client, tokens)) in [
+            ("chatgpt", sign_in(&t.0)),
+            ("muse", sign_in_at(&t.0, oauth::MUSE_CALLBACK)),
+        ] {
+            let refresh = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                    ("client_id", client.as_str()),
+                ])
+                .finish();
+            let first = oauth_token(&a, refresh.as_bytes());
+            assert_eq!(note(&first), format!("agent={agent} step=refresh"));
+            // The same refresh token again: spent.
+            let again = oauth_token(&a, refresh.as_bytes());
+            assert_eq!(note(&again), "step=refresh error=invalid_grant");
+            // The access token it replaced is refused, and the log says why.
+            let old = bearer(tokens["access_token"].as_str().unwrap());
+            let refused = oauth_mcp(&a, &old, b"{}");
+            assert_eq!(note(&refused), "error=unknown-or-expired-token");
+        }
+        assert_eq!(
+            note(&oauth_mcp(&a, &HeaderMap::new(), b"{}")),
+            "error=no-token"
+        );
+        let (_, tokens) = sign_in(&t.0);
+        let auth = bearer(tokens["access_token"].as_str().unwrap());
+        let ask = |method: &str, params: Value| {
+            note(&oauth_mcp(&a, &auth, rpc_body(method, params).as_bytes()))
+        };
+        assert_eq!(ask("initialize", json!({})), "agent=chatgpt rpc=initialize");
+        assert_eq!(
+            ask(
+                "tools/call",
+                json!({"name": "remember", "arguments": {"text": "private"}})
+            ),
+            "agent=chatgpt rpc=tools/call tool=remember"
+        );
+        // A name cannot start a line of its own.
+        assert_eq!(
+            ask("tools/call", json!({"name": "no\nsuch tool"})),
+            "agent=chatgpt rpc=tools/call tool=nosuchtool failed"
+        );
     }
 
     #[test]
