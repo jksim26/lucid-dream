@@ -1511,9 +1511,7 @@ impl Store {
                     None => include_seen || unassigned,
                 };
             if addressed && for_this_session {
-                if message.picked {
-                    message.session = (!wanted.is_empty()).then(|| wanted.join(","));
-                }
+                message.session = (!wanted.is_empty()).then(|| wanted.join(","));
                 found.push((message, was_seen));
             }
         }
@@ -2125,6 +2123,10 @@ mod message_tests {
         }
         assert!(unread(&s, Some("1")).is_empty() && unread(&s, Some("9")).is_empty());
         assert_eq!(unread(&s, None), ["old 0", "old 1"]);
+        let found = s.messages_for("claude", None, false, false).unwrap();
+        assert!(found
+            .iter()
+            .all(|m| m.session.as_deref() == Some(UNASSIGNED)));
     }
 
     #[test]
