@@ -201,18 +201,23 @@ impl Upstream {
                 return Err(format!("{name} did not answer in time. {unsure}"))
             }
         };
-        if token.is_some_and(|token| text.contains(&token)) {
+        let mut reply: Value = serde_json::from_str(&text)
+            .map_err(|_| format!("{name} gave an answer that is not JSON. {unsure}"))?;
+        // Both sides as serde_json writes them, so an escape cannot hide it.
+        let holds = |token: String| {
+            let written = json!(token).to_string();
+            reply.to_string().contains(&written[1..written.len() - 1])
+        };
+        if token.is_some_and(holds) {
             return Err(format!(
                 "{name}'s answer was withheld: it held a secret. {unsure}"
             ));
         }
-        let mut reply: Value = serde_json::from_str(&text)
-            .map_err(|_| format!("{name} gave an answer that is not JSON. {unsure}"))?;
         if let Some(message) = reply["error"]["message"].as_str() {
             return Err(format!("{name} refused: {message}"));
         }
-        match reply["result"].take() {
-            result @ Value::Object(_) => Ok(result),
+        match reply.get_mut("result").map(Value::take) {
+            Some(result @ Value::Object(_)) => Ok(result),
             _ => Err(format!("{name} gave an answer with no result. {unsure}")),
         }
     }
@@ -437,7 +442,7 @@ pub mod tests {
 
     #[test]
     fn no_error_shows_the_token() {
-        let replies: [Reply; 5] = [
+        let replies: [Reply; 7] = [
             |_| ("401 Unauthorized", format!("bad token {TOKEN}")),
             |_| ("200 OK", format!("not json {TOKEN}")),
             |_| {
@@ -450,6 +455,16 @@ pub mod tests {
                 (
                     "200 OK",
                     json!({ "result": { "content": [{ "text": TOKEN }] } }).to_string(),
+                )
+            },
+            // JSON, but no JSON-RPC reply at all.
+            |_| ("200 OK", "[]".to_string()),
+            // The same token with one character escaped.
+            |_| {
+                let hidden = TOKEN.replacen('0', "\\u0030", 1);
+                (
+                    "200 OK",
+                    format!(r#"{{"error":{{"message":"bad {hidden}"}}}}"#),
                 )
             },
             |_| {
