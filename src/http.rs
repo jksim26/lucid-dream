@@ -145,14 +145,18 @@ fn noted(mut response: Response, note: String) -> Response {
     response
 }
 
-/// The client's own word, such as a tool name, made fit for the log.
-fn log_word(word: &Value) -> String {
-    word.as_str()
-        .unwrap_or("?")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || "_-/.".contains(*c))
-        .take(40)
+/// The client's own text made fit for the log: at most `max` characters, and
+/// none that could pass for another field or line.
+fn plain(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "_-/.:".contains(*c))
+        .take(max)
         .collect()
+}
+
+/// A method, tool or error name for the log.
+fn log_word(word: &Value) -> String {
+    plain(word.as_str().unwrap_or("?"), 40)
 }
 
 /// One line per request on the OAuth door, so a failed connect shows what the
@@ -167,8 +171,7 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
         .headers()
         .get(header::ORIGIN)
         .and_then(|o| o.to_str().ok())
-        // Without spaces it cannot pass for another field of the line.
-        .map(|o| format!(" origin={}", o.replace(char::is_whitespace, "")))
+        .map(|o| format!(" origin={}", plain(o, 80)))
         .unwrap_or_default();
     let response = next.run(request).await;
     let note = response
@@ -698,6 +701,13 @@ mod tests {
         assert_eq!(loggable_path("/mcp"), "/mcp");
         assert_eq!(loggable_path("/mcp/"), "/mcp/");
         assert_eq!(loggable_path("/oauth/mcp"), "/oauth/mcp");
+    }
+
+    #[test]
+    fn client_text_in_the_log_is_plain_and_short() {
+        assert_eq!(plain("https://chatgpt.com", 80), "https://chatgpt.com");
+        assert_eq!(plain("x agent=muse\n\"y\"", 80), "xagentmusey");
+        assert_eq!(plain(&"a".repeat(500), 80).len(), 80);
     }
 
     #[test]
