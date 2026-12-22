@@ -911,7 +911,64 @@ pub struct Message {
     pub picked: bool,
     /// The sender's own session, so a reply can come back to it.
     pub from_session: Option<String>,
+    /// Which session held that number when the message was sent (see
+    /// `Around::key`): numbers are given to new sessions, keys are not.
+    pub from_key: Option<String>,
     pub text: String,
+}
+
+/// The `session` of a stored reply that belongs to no session now around.
+pub const UNASSIGNED: &str = "unknown";
+
+/// Why a reply was given to no session.
+pub enum Held {
+    /// The message it answers does not say which session sent it.
+    Unknown,
+    /// That message names this number, but not which session held it.
+    Unconfirmed(String),
+    /// The session that asked, which had this number, is no longer around.
+    Gone(String),
+}
+
+/// What a message's `re` says about who it answers.
+enum Reply {
+    /// It answers nothing its recipient sent.
+    New,
+    /// A message of the recipient's: the session number and key it carried.
+    To(Option<String>, Option<String>),
+}
+
+/// A session around, with what `Presence` leaves out.
+struct Around {
+    presence: Presence,
+    /// The same for as long as this is the same session, whatever its number.
+    key: String,
+    /// It has listened for messages, whether or not it does right now.
+    listens: bool,
+}
+
+/// Who gets an unread message without anything new being started for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reach {
+    /// A session that is listening.
+    Listening,
+    /// A Claude cloud session, woken by its own id.
+    Cloud,
+    /// A reply that belongs to no session: it waits to be asked for.
+    Unassigned,
+    /// Nobody.
+    Nobody,
+}
+
+impl Reach {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reach::Listening => "listening",
+            Reach::Cloud => "cloud",
+            Reach::Unassigned => "unassigned",
+            Reach::Nobody => "nobody",
+        }
+    }
 }
 
 /// Which sessions of the recipient a message is for.
@@ -951,6 +1008,8 @@ pub struct Sent {
     pub path: String,
     pub sessions: Vec<String>,
     pub picked: bool,
+    /// Set for a reply that was given to no session, with the reason.
+    pub held: Option<Held>,
     /// The same message was already stored moments ago, by a call whose
     /// answer the sender never got; nothing new was stored or rung.
     pub repeated: bool,
@@ -1001,6 +1060,7 @@ fn parse_message(path: String, body: &str) -> Option<Message> {
         session: get("session"),
         picked: get("picked").as_deref() == Some("true"),
         from_session: get("from_session"),
+        from_key: get("from_key"),
         text: text.trim().to_string(),
     })
 }
@@ -1040,26 +1100,111 @@ impl Store {
             .map(|sent| sent.path)
     }
 
-    /// The one session of `to` that should get a message whose sender named
-    /// none: the session being replied to if it is still around, else the
-    /// lowest-numbered session that is listening right now.
-    fn pick_session(&self, to: &str, re: Option<&str>, now: i64) -> Option<String> {
-        let sessions: Vec<Presence> = self
-            .who(now)
-            .into_iter()
-            .filter(|p| p.agent == to)
-            .collect();
-        let asked = re
-            .and_then(|path| self.read(path).ok())
-            .and_then(|body| parse_message(String::new(), &body))
-            .filter(|original| original.from == to)
-            .and_then(|original| original.from_session);
-        if let Some(asked) = asked {
-            if sessions.iter().any(|p| p.session == asked) {
-                return Some(asked);
+    /// What a message to `to` with this `re` answers.
+    fn reply(&self, to: &str, re: Option<&str>) -> Reply {
+        let Some(re) = re.map(str::trim).filter(|re| !re.is_empty()) else {
+            return Reply::New;
+        };
+        let original = self
+            .read(re)
+            .ok()
+            .and_then(|body| parse_message(String::new(), &body));
+        match original {
+            Some(m) if m.from == to => Reply::To(m.from_session, m.from_key),
+            Some(_) => Reply::New,
+            // A message that cannot be found was still answered; anything
+            // else in `re` is a topic, not a message.
+            None if re.starts_with("messages/") => Reply::To(None, None),
+            None => Reply::New,
+        }
+    }
+
+    /// Whether sessions of `agent` listen, so that a message left open to any
+    /// of them would be pushed into one.
+    pub fn listens(&self, agent: &str) -> bool {
+        self.around(agent, crate::util::unix_now())
+            .iter()
+            .any(|a| a.listens)
+    }
+
+    /// The sessions a stored message is for: none means all of them, and
+    /// `UNASSIGNED` that it is a reply whose session is not around. Judged
+    /// again at each reading for a session the server chose, because that
+    /// session may have ended and its number gone to another.
+    fn wanted(&self, m: &Message, around: &[Around]) -> Vec<String> {
+        let Some(session) = &m.session else {
+            return Vec::new();
+        };
+        if !m.picked {
+            return session.split(',').map(str::to_string).collect();
+        }
+        match self.reply(&m.to, m.re.as_deref()) {
+            Reply::To(_, key) => {
+                let holder = around.iter().find(|a| Some(&a.key) == key.as_ref());
+                vec![holder.map_or(UNASSIGNED.into(), |a| a.presence.session.clone())]
+            }
+            // A picked session that has ended: the message is anyone's.
+            Reply::New if !around.iter().any(|a| a.presence.session == *session) => Vec::new(),
+            Reply::New => vec![session.clone()],
+        }
+    }
+
+    fn reach(&self, m: &Message, around: &[Around]) -> Reach {
+        let wanted = self.wanted(m, around);
+        // A reply left open to every session starts nothing either: what was
+        // started would answer it, and be answered, without end.
+        let open_reply = wanted.is_empty()
+            && m.to != EVERYONE
+            && matches!(self.reply(&m.to, m.re.as_deref()), Reply::To(..));
+        let mut to = around
+            .iter()
+            .map(|a| &a.presence)
+            .filter(|p| wanted.is_empty() || wanted.contains(&p.session));
+        if to.clone().any(|p| p.live) {
+            Reach::Listening
+        } else if !wanted.is_empty() && to.any(crate::roster::is_cloud) {
+            Reach::Cloud
+        } else if open_reply || wanted.iter().any(|w| w == UNASSIGNED) {
+            Reach::Unassigned
+        } else {
+            Reach::Nobody
+        }
+    }
+
+    /// Every unread message for `who`, with who gets it as things are.
+    pub fn unread_reach(&self, who: &str) -> Result<Vec<(String, Reach)>, StoreError> {
+        check_name("agent", who)?;
+        let dir = self.root.join("messages");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let seen_text = match fs::read_to_string(self.root.join(".lucid").join("seen").join(who)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            read => read.unwrap_or_default(),
+        };
+        let seen: std::collections::HashSet<&str> = seen_text.lines().collect();
+        let around = self.around(who, crate::util::unix_now());
+        let mut files = Vec::new();
+        self.walk(&dir, &mut files)?;
+        files.sort();
+        let mut unread = Vec::new();
+        for file in files {
+            let path = self.rel(&file);
+            if seen.contains(path.as_str()) {
+                continue;
+            }
+            let Some(m) = fs::read_to_string(&file)
+                .ok()
+                .and_then(|b| parse_message(path, &b))
+            else {
+                continue;
+            };
+            if m.to == who || (m.to == EVERYONE && m.from != who) {
+                let reach = self.reach(&m, &around);
+                unread.push((m.path, reach));
             }
         }
-        sessions.into_iter().find(|p| p.live).map(|p| p.session)
+        Ok(unread)
     }
 
     /// Leave a message for `to`. `from_session` is the sender's own session
@@ -1092,20 +1237,56 @@ impl Store {
         }
         let text = check_text(text)?;
         let hash = &sha256_hex(text.as_bytes())[..8];
+        let at = crate::util::unix_now();
+        let reply = self.reply(to, re);
+        // Naming the number a message came from means the session that sent
+        // it, so it is delivered like any reply, not to whoever has the
+        // number now.
+        let audience = match (audience, &reply) {
+            (Audience::Sessions(named), Reply::To(Some(asked), Some(_)))
+                if named == [asked.clone()] =>
+            {
+                Audience::Pick
+            }
+            (audience, _) => audience,
+        };
         if let Some(earlier) =
             self.same_send(from, from_session, to, &audience, hash, text, re, now)
         {
             return Ok(earlier);
         }
+        let mut held = None;
         let (sessions, picked) = match audience {
             Audience::Every => (Vec::new(), false),
             Audience::Sessions(sessions) => (sessions, false),
             // A message to every agent goes to every session of each.
             Audience::Pick if to == EVERYONE => (Vec::new(), false),
-            Audience::Pick => match self.pick_session(to, re, crate::util::unix_now()) {
-                Some(session) => (vec![session], true),
-                None => (Vec::new(), false),
-            },
+            Audience::Pick => {
+                let around = self.around(to, at);
+                let listens = around.iter().any(|a| a.listens);
+                match reply {
+                    Reply::To(Some(asked), Some(key)) => {
+                        match around.iter().find(|a| a.key == key) {
+                            Some(asker) => (vec![asker.presence.session.clone()], true),
+                            None => {
+                                held = Some(Held::Gone(asked));
+                                (Vec::new(), true)
+                            }
+                        }
+                    }
+                    Reply::To(asked, _) if listens => {
+                        held = Some(asked.map_or(Held::Unknown, Held::Unconfirmed));
+                        (Vec::new(), true)
+                    }
+                    // Its sessions never listen, so nobody is disturbed.
+                    Reply::To(..) => (Vec::new(), false),
+                    // The lowest-numbered session listening right now.
+                    Reply::New => match around.into_iter().find(|a| a.presence.live) {
+                        Some(one) => (vec![one.presence.session], true),
+                        None => (Vec::new(), false),
+                    },
+                }
+            }
         };
         let mut body = format!("---\nfrom: {from}\nto: {to}\nat: {}\n", now.iso());
         if let Some(re) = re.map(field).filter(|v| !v.is_empty()) {
@@ -1113,8 +1294,14 @@ impl Store {
         }
         if let Some(mine) = from_session.map(label).filter(|v| !v.is_empty()) {
             body.push_str(&format!("from_session: {mine}\n"));
+            let around = self.around(from, at);
+            if let Some(sender) = around.iter().find(|a| a.presence.session == mine) {
+                body.push_str(&format!("from_key: {}\n", sender.key));
+            }
         }
-        if !sessions.is_empty() {
+        if held.is_some() {
+            body.push_str(&format!("session: {UNASSIGNED}\n"));
+        } else if !sessions.is_empty() {
             body.push_str(&format!("session: {}\n", sessions.join(",")));
         }
         if picked {
@@ -1133,6 +1320,7 @@ impl Store {
             path: rel,
             sessions,
             picked,
+            held,
             repeated: false,
         })
     }
@@ -1200,12 +1388,18 @@ impl Store {
                     && same_audience
                     && found.as_ref().is_none_or(|(t, _)| at > *t)
                 {
+                    let held = (sessions == [UNASSIGNED]).then(|| match self.reply(to, re) {
+                        Reply::To(Some(asked), Some(_)) => Held::Gone(asked),
+                        Reply::To(Some(asked), None) => Held::Unconfirmed(asked),
+                        _ => Held::Unknown,
+                    });
                     found = Some((
                         at,
                         Sent {
                             path: rel,
-                            sessions,
+                            sessions: if held.is_some() { Vec::new() } else { sessions },
                             picked: m.picked,
+                            held,
                             repeated: true,
                         },
                     ));
@@ -1255,12 +1449,7 @@ impl Store {
         let seen_text = fs::read_to_string(&seen_file).unwrap_or_default();
         let seen: std::collections::HashSet<&str> = seen_text.lines().collect();
 
-        let around: std::collections::HashSet<String> = self
-            .who(crate::util::unix_now())
-            .into_iter()
-            .filter(|p| p.agent == who)
-            .map(|p| p.session)
-            .collect();
+        let around = self.around(who, crate::util::unix_now());
 
         let mut files = Vec::new();
         self.walk(&dir, &mut files)?;
@@ -1272,40 +1461,41 @@ impl Store {
             if was_seen && !include_seen {
                 continue;
             }
-            let Some(message) = fs::read_to_string(&file)
+            let Some(mut message) = fs::read_to_string(&file)
                 .ok()
                 .and_then(|b| parse_message(path, &b))
             else {
                 continue;
             };
+            let wanted = self.wanted(&message, &around);
+            let unassigned = wanted == [UNASSIGNED];
             // A message from the reader's own agent is for it only when another
             // session of that agent sent it to this session by number.
             let from_sibling = message.from == who
                 && message.to == who
-                && !message.picked
-                && match (&message.session, session) {
-                    (Some(wanted), Some(mine)) => {
-                        wanted.split(',').any(|w| w == mine)
+                && match session {
+                    Some(mine) => {
+                        wanted.iter().any(|w| w == mine)
                             && message.from_session.as_deref() != Some(mine)
                     }
-                    _ => false,
+                    None => unassigned,
                 };
             let addressed = if message.from == who {
                 from_sibling
             } else {
                 message.to == who || message.to == EVERYONE
             };
-            // A session the server picked may have ended before it read the
-            // message; then the message is anyone's.
-            let orphaned = |wanted: &str| message.picked && !around.contains(wanted);
-            let for_this_session = match (&message.session, session) {
-                (None, _) => true,
-                (Some(wanted), Some(mine)) => {
-                    wanted.split(',').any(|w| w == mine) || orphaned(wanted)
-                }
-                (Some(wanted), None) => include_seen || orphaned(wanted),
-            };
+            // An unassigned reply is handed only to a caller that names no
+            // session: a listening session always names itself.
+            let for_this_session = wanted.is_empty()
+                || match session {
+                    Some(mine) => wanted.iter().any(|w| w == mine),
+                    None => include_seen || unassigned,
+                };
             if addressed && for_this_session {
+                if unassigned {
+                    message.session = Some(UNASSIGNED.into());
+                }
                 found.push((message, was_seen));
             }
         }
@@ -1346,12 +1536,7 @@ impl Store {
         let seen_text =
             fs::read_to_string(self.root.join(".lucid").join("seen").join(who)).unwrap_or_default();
         let seen: std::collections::HashSet<&str> = seen_text.lines().collect();
-        let around: std::collections::HashSet<String> = self
-            .who(crate::util::unix_now())
-            .into_iter()
-            .filter(|p| p.agent == who)
-            .map(|p| p.session)
-            .collect();
+        let around = self.around(who, crate::util::unix_now());
         let mut files = Vec::new();
         self.walk(&dir, &mut files)?;
         let mut waiting = std::collections::BTreeSet::new();
@@ -1366,19 +1551,10 @@ impl Store {
             else {
                 continue;
             };
-            let addressed = if m.from == who {
-                m.to == who && !m.picked
-            } else {
-                m.to == who || m.to == EVERYONE
-            };
-            let Some(wanted) = m.session.filter(|_| addressed) else {
-                continue;
-            };
-            // An orphaned pick is returned to anyone already.
-            if m.picked && !around.contains(&wanted) {
-                continue;
+            if m.to == who || (m.to == EVERYONE && m.from != who) {
+                let wanted = self.wanted(&m, &around);
+                waiting.extend(wanted.into_iter().filter(|w| w != UNASSIGNED));
             }
-            waiting.extend(wanted.split(',').map(str::to_string));
         }
         Ok(waiting.into_iter().collect())
     }
@@ -1474,6 +1650,20 @@ impl Store {
     }
 
     pub fn who(&self, now: i64) -> Vec<Presence> {
+        self.everyone_around(now)
+            .into_iter()
+            .map(|a| a.presence)
+            .collect()
+    }
+
+    /// The sessions of one agent, as `who` lists them.
+    fn around(&self, agent: &str, now: i64) -> Vec<Around> {
+        let mut all = self.everyone_around(now);
+        all.retain(|a| a.presence.agent == agent);
+        all
+    }
+
+    fn everyone_around(&self, now: i64) -> Vec<Around> {
         let mut found = Vec::new();
         let root = self.root.join(".lucid").join("presence");
         for agent_dir in fs::read_dir(root).into_iter().flatten().flatten() {
@@ -1494,7 +1684,9 @@ impl Store {
                 if now - at > PRESENCE_KEPT_SECS {
                     continue;
                 }
-                found.push(Presence {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let key = sha256_hex(format!("{agent}/{name}").as_bytes())[..16].to_string();
+                let presence = Presence {
                     agent: agent.clone(),
                     // Only a cloud session's id is kept; others need none here.
                     id: text("cloud"),
@@ -1505,11 +1697,16 @@ impl Store {
                     // A listener that stopped checking in is no longer listening.
                     live: entry["live"] == true && now - at <= LISTENING_SECS,
                     at,
+                };
+                found.push(Around {
+                    presence,
+                    key,
+                    listens: entry["live"] == true,
                 });
             }
         }
         let number = |p: &Presence| p.session.parse::<u64>().unwrap_or(0);
-        found.sort_by_key(|p| (p.agent.clone(), number(p)));
+        found.sort_by_key(|a| (a.presence.agent.clone(), number(&a.presence)));
         found
     }
 }
@@ -1802,7 +1999,7 @@ mod message_tests {
             )
             .unwrap();
         assert_eq!(reply.sessions, ["2"]);
-        // Without `re`, or once the asker is gone, a listening session gets it.
+        // Without `re` a listening session gets it.
         let other = s
             .send_for("grok", None, "claude", Audience::Pick, "fyi", None, &now)
             .unwrap();
@@ -1819,7 +2016,174 @@ mod message_tests {
                 &now,
             )
             .unwrap();
-        assert_eq!(late.sessions, ["1"]);
+        assert!(late.sessions.is_empty() && matches!(late.held, Some(Held::Gone(n)) if n == "2"));
+    }
+
+    fn unread(s: &Store, session: Option<&str>) -> Vec<String> {
+        s.messages_for("claude", session, false, false)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text)
+            .collect()
+    }
+
+    fn answer(s: &Store, session: Option<&str>, text: &str, re: &str) -> Sent {
+        let to = Audience::parse(session);
+        s.send_for("messenger", None, "claude", to, text, Some(re), &Utc::now())
+            .unwrap()
+    }
+
+    fn ask(s: &Store, from_session: Option<&str>, text: &str) -> String {
+        let to = Audience::Pick;
+        s.send_for(
+            "claude",
+            from_session,
+            "messenger",
+            to,
+            text,
+            None,
+            &Utc::now(),
+        )
+        .unwrap()
+        .path
+    }
+
+    fn reaches(s: &Store) -> Vec<Reach> {
+        let unread = s.unread_reach("claude").unwrap();
+        unread.into_iter().map(|(_, reach)| reach).collect()
+    }
+
+    #[test]
+    fn a_reply_to_a_message_without_a_session_is_given_to_none() {
+        let t = Temp::new();
+        let s = t.store();
+        assert_eq!(around(&s, "claude", "asker", false), "1");
+        assert_eq!(around(&s, "claude", "unrelated", true), "2");
+        let asked = ask(&s, None, "question");
+        let reply = answer(&s, None, "answer", &asked);
+        assert!(reply.sessions.is_empty() && matches!(reply.held, Some(Held::Unknown)));
+        assert!(unread(&s, Some("1")).is_empty() && unread(&s, Some("2")).is_empty());
+        assert_eq!(unread(&s, None), ["answer"]);
+        assert!(s.waiting_sessions("claude").unwrap().is_empty());
+        assert_eq!(reaches(&s), [Reach::Unassigned]);
+        // A retry is the same reply; naming a session, or all, is not.
+        assert!(matches!(
+            answer(&s, None, "answer", &asked),
+            Sent {
+                repeated: true,
+                held: Some(Held::Unknown),
+                ..
+            }
+        ));
+        let every = answer(&s, Some("all"), "answer", &asked);
+        assert!(!every.repeated && every.held.is_none());
+        // One that cannot be found is no better known.
+        let lost = answer(&s, None, "lost", "messages/2026-01-01/none.md");
+        assert!(matches!(lost.held, Some(Held::Unknown)));
+        assert_eq!(answer(&s, Some("1"), "named", &asked).sessions, ["1"]);
+        // A topic in `re` is no reply, nor is a follow-up to one's own message.
+        assert_eq!(answer(&s, None, "topic", "the release").sessions, ["2"]);
+        let own = answer(&s, None, "first", "").path;
+        assert_eq!(answer(&s, None, "second", &own).sessions, ["2"]);
+    }
+
+    #[test]
+    fn a_pick_made_by_an_older_server_for_such_a_reply_does_not_count() {
+        // A process that was not restarted yet still writes these.
+        let t = Temp::new();
+        let s = t.store();
+        assert_eq!(around(&s, "claude", "unrelated", true), "1");
+        let asked = ask(&s, None, "question");
+        let old = format!(
+            "---\nfrom: messenger\nto: claude\nat: x\nre: {asked}\nsession: 1\npicked: true\n---\n\nold\n"
+        );
+        s.create(
+            "messages/2026-01-01/20260101T000000Z-messenger-0.md",
+            &old,
+            false,
+        )
+        .unwrap();
+        assert!(unread(&s, Some("1")).is_empty());
+        assert_eq!(unread(&s, None), ["old"]);
+    }
+
+    #[test]
+    fn a_reply_never_goes_to_the_next_holder_of_the_askers_number() {
+        let t = Temp::new();
+        let s = t.store();
+        assert_eq!(around(&s, "claude", "asker", true), "1");
+        let asked = ask(&s, Some("1"), "question");
+        // Sent while the asker is around, but not read before it ends.
+        assert_eq!(answer(&s, None, "early", &asked).sessions, ["1"]);
+        s.check_out("claude", "asker").unwrap();
+        assert_eq!(around(&s, "claude", "next", true), "1");
+        assert!(unread(&s, Some("1")).is_empty());
+        // Sent afterwards, whether or not it names the number.
+        for (session, text) in [(None, "late"), (Some("1"), "late, named")] {
+            let late = answer(&s, session, text, &asked);
+            assert!(matches!(late.held, Some(Held::Gone(n)) if n == "1"));
+            assert!(answer(&s, session, text, &asked).repeated);
+        }
+        assert!(unread(&s, Some("1")).is_empty());
+        assert_eq!(reaches(&s), [Reach::Unassigned; 3]);
+        // The asker returns, under another number, and finds all three.
+        assert_eq!(around(&s, "claude", "asker", false), "2");
+        assert_eq!(unread(&s, Some("2")).len(), 3);
+        assert!(unread(&s, Some("1")).is_empty());
+    }
+
+    #[test]
+    fn a_reply_to_an_agent_whose_sessions_never_listen_is_delivered_as_before() {
+        let t = Temp::new();
+        let s = t.store();
+        around(&s, "grok", "g", false);
+        let send = |from, to, re: Option<&str>| {
+            s.send_for(from, None, to, Audience::Pick, "x", re, &Utc::now())
+                .unwrap()
+        };
+        let asked = send("grok", "claude", None).path;
+        let reply = send("claude", "grok", Some(&asked));
+        assert!(reply.held.is_none() && reply.sessions.is_empty());
+        assert_eq!(
+            s.messages_for("grok", Some("1"), false, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        // The same for Claude with no session around starts nothing: what was
+        // started could answer, and be answered, for ever.
+        let asked = ask(&s, None, "question");
+        answer(&s, None, "answer", &asked);
+        assert_eq!(reaches(&s), [Reach::Nobody, Reach::Unassigned]);
+    }
+
+    #[test]
+    fn unread_messages_say_who_gets_them() {
+        let t = Temp::new();
+        let s = t.store();
+        let send = |session: Option<&str>, text: &str| {
+            let to = Audience::parse(session);
+            s.send_for("grok", None, "claude", to, text, None, &Utc::now())
+                .unwrap();
+        };
+        send(None, "a");
+        assert_eq!(reaches(&s), [Reach::Nobody]);
+        s.messages("claude", false, true).unwrap();
+        around(&s, "claude", "session_01EXAMPLEEXAMPLEEXAMPLEA", false);
+        around(&s, "claude", "idle", false);
+        send(Some("1"), "b");
+        assert_eq!(reaches(&s), [Reach::Cloud]);
+        s.messages_for("claude", Some("1"), false, true).unwrap();
+        // Idle, or a number nobody has: nobody. A cloud session is not woken
+        // for a message that does not name it.
+        for (session, text) in [(Some("2"), "c"), (Some("9"), "d"), (None, "e")] {
+            send(session, text);
+        }
+        assert_eq!(reaches(&s), [Reach::Nobody; 3]);
+        around(&s, "claude", "listener", true);
+        let mut now = reaches(&s);
+        now.sort_by_key(|r| r.name());
+        assert_eq!(now, [Reach::Listening, Reach::Nobody, Reach::Nobody]);
     }
 
     #[test]

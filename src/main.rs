@@ -149,6 +149,10 @@ On any device:
   lucid-dream rule [--mcp]                       print the rule to paste into an agent's
                                                 instructions file (AGENTS.md and the like)
   lucid-dream who [--root <dir> | --url URL]    List the agents and their sessions
+  lucid-dream unreached <agent> --root <dir>     as JSON for scripts: the agent's listening
+                                                sessions, and for each unread message who gets
+                                                it: listening, cloud, unassigned (a reply whose
+                                                session is unknown or gone) or nobody
   lucid-dream watchdog --check pc=http://<pc>:7878/health[,n8n=http://<pc>:5678/healthz]
                        [--fails 2] [--state FILE] [--env-file FILE]
                                                 for a machine other than the one it watches:
@@ -216,6 +220,7 @@ fn main() -> ExitCode {
         "webhook" => cmd_webhook(raw),
         "channel" => cmd_channel(raw),
         "who" => cmd_who(raw),
+        "unreached" => cmd_unreached(raw),
         "watchdog" => cmd_watchdog(raw),
         "trust" => cmd_trust(raw),
         "record" => cmd_record(raw),
@@ -1105,6 +1110,34 @@ fn cmd_who(raw: Vec<String>) -> Result<(), String> {
         Client::from_env(args.option("--url"), HOOK_TIMEOUT)?.call("who", serde_json::json!({}))?
     };
     println!("{}", list.trim_end());
+    Ok(())
+}
+
+/// For a script that a webhook starts: which unread messages of an agent have
+/// nobody to receive them. JSON, so that a change of wording in `who` cannot
+/// break the script.
+fn cmd_unreached(raw: Vec<String>) -> Result<(), String> {
+    let args = Args::parse(raw, &["--root"], &[])?;
+    let [agent] = args.words.as_slice() else {
+        return Err("usage: lucid-dream unreached <agent> --root <dir>".into());
+    };
+    let store = args.store()?;
+    let listening: Vec<String> = store
+        .who(util::unix_now())
+        .into_iter()
+        .filter(|p| p.agent == *agent && p.live)
+        .map(|p| p.session)
+        .collect();
+    let unread: Vec<serde_json::Value> = store
+        .unread_reach(agent)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(path, reach)| serde_json::json!({ "path": path, "reach": reach.name() }))
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({ "agent": agent, "listening": listening, "unread": unread })
+    );
     Ok(())
 }
 

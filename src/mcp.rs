@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use crate::events;
 use crate::oauth;
 use crate::store::{
-    lesson_rules, Audience, Log, Note, NoteKind, Presence, Remembered, Store, StoreError, EVERYONE,
-    INDEX, LESSONS, MAX_RULES_CHARS,
+    lesson_rules, Audience, Held, Log, Note, NoteKind, Presence, Reach, Remembered, Store,
+    StoreError, EVERYONE, INDEX, LESSONS, MAX_RULES_CHARS, UNASSIGNED,
 };
 use crate::tokens::{self, Tokens};
 use crate::trust;
@@ -291,8 +291,8 @@ fn tools() -> Value {
                     "to": { "type": "string", "description": "The agent's name, e.g. claude, codex or grok, or \"all\" for every agent. It may be your own agent name when `session` names another of its sessions." },
                     "text": { "type": "string" },
                     "re": { "type": "string", "description": "Path of the message this replies to, if any." },
-                    "session": { "type": "string", "description": "Which session of that agent, by its number in `who`: one (\"3\"), several (\"1,3\"), or \"all\" for every session. Omit it and exactly one session gets the message: the one you are replying to if `re` is set, otherwise one that is listening now." },
-                    "from_session": { "type": "string", "description": "Your own session number, if you have one, so that a reply to this message comes back to your session." }
+                    "session": { "type": "string", "description": "Which session of that agent, by its number in `who`: one (\"3\"), several (\"1,3\"), or \"all\" for every session. Omit it and exactly one session gets the message: the one you are replying to if `re` is set, otherwise one that is listening now. A reply whose session is unknown or gone is given to none, and the answer says so." },
+                    "from_session": { "type": "string", "description": "Your own session number, if you have one, so that a reply to this message comes back to your session. Without it, a reply reaches no session by itself." }
                 },
                 "required": ["to", "text"]
             },
@@ -411,6 +411,29 @@ fn lessons_block(store: &Store) -> String {
         String::new()
     };
     format!("{LESSONS_MARK}Rules the user's agents learned from things that went wrong; follow them.\n\n{shown}{cut}")
+}
+
+/// Why a reply went to no session, and what its sender can do about it.
+fn held_back(why: &Held) -> String {
+    // With `re`, the old number still means the session that has gone.
+    let same = match why {
+        Held::Gone(n) => format!(" (for whichever session is {n} now, leave out `re`)"),
+        _ => String::new(),
+    };
+    let why = match why {
+        Held::Unknown => "the message you replied to does not say which session sent it".into(),
+        Held::Unconfirmed(n) => format!(
+            "the message you replied to names session {n}, but it is not recorded which session \
+             had that number then"
+        ),
+        Held::Gone(n) => {
+            format!("the session that sent the message you replied to (then {n}) is not around")
+        }
+    };
+    format!(
+        "{why}. The reply waits unread and is pushed to no session. To reach one, send it again \
+         with `session` set to its number in `who`{same}"
+    )
 }
 
 fn call_tool(
@@ -631,6 +654,10 @@ fn call_tool(
                             ),
                             (list, _) => format!("{to} (session {})", list.join(", ")),
                         };
+                        let whom = match &sent.held {
+                            Some(why) => format!("{to}, but to no session: {}", held_back(why)),
+                            None => whom,
+                        };
                         if sent.repeated {
                             return format!(
                                 "already sent to {whom}: {} (this repeats it word for word \
@@ -639,7 +666,17 @@ fn call_tool(
                             );
                         }
                         // Wake recipients that have a webhook; others read it when they next look.
-                        let mut woken = webhook::nudge(store.root(), &to, who);
+                        // A reply that no session gets rings nobody whose sessions listen.
+                        let mut woken = if sent.held.is_some() && store.listens(&to) {
+                            Vec::new()
+                        } else {
+                            let reached = store.unread_reach(&to).is_ok_and(|unread| {
+                                unread.iter().any(|(path, reach)| {
+                                    *path == sent.path && *reach != Reach::Nobody
+                                })
+                            });
+                            webhook::nudge(store.root(), &to, who, reached)
+                        };
                         // Claude cloud sessions are woken by session, not by agent.
                         let present = store.who(unix_now());
                         for session in crate::cloud::wake(&present, &to, &sent.sessions, who) {
@@ -674,9 +711,32 @@ fn call_tool(
                     waiting.join(", ")
                 )
             });
+            // One that did name its session is told of replies that belong to none.
+            let unassigned = match session {
+                Some(_) if !as_json => store.unread_reach(who).map_or(0, |unread| {
+                    unread
+                        .iter()
+                        .filter(|(_, reach)| *reach == Reach::Unassigned)
+                        .count()
+                }),
+                _ => 0,
+            };
+            let hint = hint.or_else(|| {
+                (unassigned > 0).then(|| {
+                    format!(
+                        "{unassigned} unread reply(ies) for {who} belong to no known session. If \
+                         you are waiting for an answer, call `messages` without `session` to \
+                         see them."
+                    )
+                })
+            });
             store
                 .messages_for(who, session.as_deref(), all, !peek)
-                .map(|found| {
+                .map(|mut found| {
+                    // A program that peeks wakes a session with what it finds.
+                    if as_json && peek && !all {
+                        found.retain(|m| m.session.as_deref() != Some(UNASSIGNED));
+                    }
                     if as_json {
                         let list: Vec<Value> = found
                             .iter()
@@ -1548,5 +1608,51 @@ mod tests {
         .unwrap();
         assert_eq!(send("pager")["isError"], false);
         assert_eq!(send("gone")["isError"], true);
+    }
+
+    #[test]
+    fn a_reply_with_no_known_session_is_pushed_to_nobody_and_its_sender_is_told() {
+        let t = Temp::new();
+        let s = t.store();
+        let live = |id: &str| json!({ "id": id, "device": "pc", "live": true });
+        assert_eq!(text(&call(&s, "claude", "check_in", live("a"))), "1");
+        webhook::set(
+            &webhook::path(s.root()),
+            "claude",
+            "http://127.0.0.1:9/x",
+            None,
+        )
+        .unwrap();
+        let sent = call(
+            &s,
+            "claude",
+            "send",
+            json!({ "to": "messenger", "text": "question" }),
+        );
+        let asked = text(&sent).split(": ").nth(1).unwrap().to_string();
+        let reply = call(
+            &s,
+            "messenger",
+            "send",
+            json!({ "to": "claude", "text": "answer", "re": asked }),
+        );
+        assert!(
+            text(&reply).contains("does not say which session sent it"),
+            "{}",
+            text(&reply)
+        );
+        assert!(text(&reply).contains("`session` set to its number"));
+        assert!(!text(&reply).contains("woke"));
+        // What a listening session asks, with its number or having lost it.
+        for args in [json!({ "session": "1" }), json!({})] {
+            let mut args = args;
+            args["peek"] = json!(true);
+            args["json"] = json!(true);
+            assert_eq!(text(&call(&s, "claude", "messages", args)), "[]");
+        }
+        let mine = call(&s, "claude", "messages", json!({ "session": "1" }));
+        assert!(text(&mine).starts_with("no new messages\n1 unread reply(ies)"));
+        let any = call(&s, "claude", "messages", json!({}));
+        assert!(text(&any).contains("for session: unknown") && text(&any).contains("answer"));
     }
 }

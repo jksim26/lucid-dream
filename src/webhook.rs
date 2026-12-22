@@ -22,7 +22,7 @@ use crate::util::valid_name;
 const MIN_GAP: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-static LAST_NUDGE: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+static LAST_NUDGE: Mutex<Option<HashMap<(String, bool), Instant>>> = Mutex::new(None);
 
 pub struct Hook {
     pub url: String,
@@ -140,13 +140,15 @@ pub fn post(hook: &Hook, body: &Value) -> Result<u16, String> {
 }
 
 /// After a message from `from` to `to` is stored: nudge the recipients that
-/// have a webhook, in the background. Returns who is being nudged.
-pub fn nudge(root: &Path, to: &str, from: &str) -> Vec<String> {
+/// have a webhook, in the background. Returns who is being nudged. `reached`
+/// says a session already gets this message: such nudges are counted apart,
+/// so that one never uses up the nudge of a message that has nobody.
+pub fn nudge(root: &Path, to: &str, from: &str, reached: bool) -> Vec<String> {
     let hooks = load(&path(root));
     let mut nudged = Vec::new();
     for (agent, hook) in hooks {
         let addressed = agent == to || (to == EVERYONE && agent != from);
-        if !addressed || !due(&agent) {
+        if !addressed || !due(&agent, reached) {
             continue;
         }
         let body = payload(&agent, from);
@@ -162,17 +164,18 @@ pub fn nudge(root: &Path, to: &str, from: &str) -> Vec<String> {
 }
 
 /// Whether enough time has passed since this agent was last nudged; records the nudge.
-fn due(agent: &str) -> bool {
+fn due(agent: &str, reached: bool) -> bool {
     let mut guard = LAST_NUDGE.lock().unwrap_or_else(|e| e.into_inner());
     let last = guard.get_or_insert_with(HashMap::new);
     let now = Instant::now();
+    let key = (agent.to_string(), reached);
     if last
-        .get(agent)
+        .get(&key)
         .is_some_and(|t| now.duration_since(*t) < MIN_GAP)
     {
         return false;
     }
-    last.insert(agent.to_string(), now);
+    last.insert(key, now);
     true
 }
 
@@ -266,10 +269,10 @@ mod tests {
         // Unique names: the throttle is shared by every test in this process.
         set(&path(&t.0), "wake-a", &url, None).unwrap();
         set(&path(&t.0), "wake-b", "http://127.0.0.1:9/never", None).unwrap();
-        assert_eq!(nudge(&t.0, "wake-a", "claude"), ["wake-a"]);
+        assert_eq!(nudge(&t.0, "wake-a", "claude", false), ["wake-a"]);
         assert!(handle.join().unwrap().contains("\"to\":\"wake-a\""));
-        assert!(nudge(&t.0, "wake-a", "claude").is_empty());
-        assert!(nudge(&t.0, "nobody", "claude").is_empty());
+        assert!(nudge(&t.0, "wake-a", "claude", false).is_empty());
+        assert!(nudge(&t.0, "nobody", "claude", false).is_empty());
     }
 
     #[test]
@@ -277,6 +280,16 @@ mod tests {
         let t = Temp::new();
         set(&path(&t.0), "wake-c", "http://127.0.0.1:9/never", None).unwrap();
         set(&path(&t.0), "wake-d", "http://127.0.0.1:9/never", None).unwrap();
-        assert_eq!(nudge(&t.0, EVERYONE, "wake-c"), ["wake-d"]);
+        assert_eq!(nudge(&t.0, EVERYONE, "wake-c", false), ["wake-d"]);
+    }
+
+    #[test]
+    fn a_nudge_for_a_message_someone_gets_does_not_hold_back_one_nobody_gets() {
+        let t = Temp::new();
+        set(&path(&t.0), "wake-e", "http://127.0.0.1:9/never", None).unwrap();
+        assert_eq!(nudge(&t.0, "wake-e", "grok", true), ["wake-e"]);
+        assert!(nudge(&t.0, "wake-e", "grok", true).is_empty());
+        assert_eq!(nudge(&t.0, "wake-e", "grok", false), ["wake-e"]);
+        assert!(nudge(&t.0, "wake-e", "grok", false).is_empty());
     }
 }
