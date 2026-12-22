@@ -1116,7 +1116,7 @@ mod tests {
             &s,
             "claude",
             "check_in",
-            json!({ "id": "session_01LN7T5LY62KkVpdbiw8YXmY", "device": "cloud" }),
+            json!({ "id": "session_01EXAMPLEEXAMPLEEXAMPLEA", "device": "cloud" }),
         );
         let n = text(&checked).to_string();
         call(

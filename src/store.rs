@@ -1706,7 +1706,7 @@ mod message_tests {
     fn a_cloud_session_keeps_its_exact_id_and_others_keep_none() {
         let t = Temp::new();
         let s = t.store();
-        let cloud = "session_01LN7T5LY62KkVpdbiw8YXmY";
+        let cloud = "session_01EXAMPLEEXAMPLEEXAMPLEA";
         assert_eq!(around(&s, "claude", cloud, false), "1");
         assert_eq!(around(&s, "claude", "0d6789be-a447-4753-ae49", false), "2");
         let ids: Vec<(String, String)> = s

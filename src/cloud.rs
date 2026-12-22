@@ -27,7 +27,13 @@ static LAST_NUDGE: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
 /// The `claude` command to run, when cloud wake-ups are on.
 pub fn command() -> Option<String> {
-    std::env::var(ENV).ok().filter(|c| !c.trim().is_empty())
+    // A test must never ring a real session, and the machine it runs on may
+    // have `ENV` set for its own server.
+    #[cfg(test)]
+    let set = tests::COMMAND.with_borrow(|c| c.clone());
+    #[cfg(not(test))]
+    let set = std::env::var(ENV).ok();
+    set.filter(|c| !c.trim().is_empty())
 }
 
 /// Whether a check-in id is a Claude cloud session's own id.
@@ -110,6 +116,95 @@ fn due(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::Temp;
+    use crate::store::Store;
+
+    thread_local! {
+        /// Stands in for `ENV`, for the one test that sets it.
+        pub static COMMAND: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    const A: &str = "session_01EXAMPLEEXAMPLEEXAMPLEA";
+    const B: &str = "session_01EXAMPLEEXAMPLEEXAMPLEB";
+    const DAY: i64 = 24 * 3600;
+
+    fn check_in(s: &Store, id: &str, at: i64) -> String {
+        let mut p = presence("claude", "", id);
+        p.at = at;
+        s.check_in(&p).unwrap()
+    }
+
+    /// The cloud ids a message to session `number` would wake at `now`.
+    fn woken(s: &Store, number: &str, now: i64) -> Vec<String> {
+        targets(&s.who(now), "claude", &[number.to_string()])
+            .iter()
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_machines_own_wake_command_is_never_used_in_tests() {
+        // Set for a second run of this one test, not here, where other tests
+        // are reading the environment.
+        const SET: &str = "no-such-command-lucid-dream-test";
+        if std::env::var(ENV).as_deref() == Ok(SET) {
+            assert_eq!(command(), None);
+            let present = [presence("claude", "1", A)];
+            assert!(wake(&present, "claude", &["1".into()], "messenger").is_empty());
+            return;
+        }
+        let name = "cloud::tests::the_machines_own_wake_command_is_never_used_in_tests";
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env(ENV, SET)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    fn a_reassigned_number_wakes_only_the_session_that_holds_it_now() {
+        let t = Temp::new();
+        let s = t.store();
+        let start = 1_800_000_000;
+        assert_eq!(check_in(&s, A, start), "1");
+        // A is gone for four days; its number goes to B.
+        let later = start + 4 * DAY;
+        assert_eq!(check_in(&s, B, later), "1");
+        assert_eq!(woken(&s, "1", later), [B]);
+        // A comes back under a new number, and each is woken for its own.
+        assert_eq!(check_in(&s, A, later + 1), "2");
+        assert_eq!(woken(&s, "1", later + 1), [B]);
+        assert_eq!(woken(&s, "2", later + 1), [A]);
+    }
+
+    #[test]
+    fn a_stale_check_in_wakes_nobody() {
+        let t = Temp::new();
+        let s = t.store();
+        let start = 1_800_000_000;
+        assert_eq!(check_in(&s, A, start), "1");
+        assert_eq!(woken(&s, "1", start + DAY), [A]);
+        assert!(woken(&s, "1", start + 4 * DAY).is_empty());
+        // A local session that takes the number over is not a cloud wake.
+        assert_eq!(check_in(&s, "local", start + 4 * DAY), "1");
+        assert!(woken(&s, "1", start + 4 * DAY).is_empty());
+    }
+
+    #[test]
+    fn one_cloud_id_checking_in_again_is_woken_once() {
+        let t = Temp::new();
+        let s = t.store();
+        let start = 1_800_000_000;
+        assert_eq!(check_in(&s, "local", start), "1");
+        for i in 0..3 {
+            assert_eq!(check_in(&s, A, start + i), "2");
+        }
+        assert_eq!(woken(&s, "2", start + 3), [A]);
+        assert!(woken(&s, "1", start + 3).is_empty());
+    }
 
     fn presence(agent: &str, session: &str, id: &str) -> Presence {
         Presence {
@@ -126,16 +221,16 @@ mod tests {
 
     #[test]
     fn only_real_cloud_ids_count() {
-        assert!(is_cloud_id("session_01LN7T5LY62KkVpdbiw8YXmY"));
-        assert!(is_cloud_id("cse_01LN7T5P9aXLWF9kK58xexks"));
+        assert!(is_cloud_id("session_01EXAMPLEEXAMPLEEXAMPLEA"));
+        assert!(is_cloud_id("cse_01EXAMPLEEXAMPLEEXAMPLEB"));
         for bad in [
             "",
             "session_",
             "session_short",
             "0d6789be-a447-4753-ae49-9247170deded",
-            "session_01LN7T5LY62K; rm -rf /",
-            "session_01LN7T5LY62K --dangerously",
-            "xsession_01LN7T5LY62KkVpdbiw8YXmY",
+            "session_01EXAMPLE12; rm -rf /",
+            "session_01EXAMPLE12 --dangerously",
+            "xsession_01EXAMPLEEXAMPLEEXAMPLEA",
         ] {
             assert!(!is_cloud_id(bad), "{bad}");
         }
@@ -144,7 +239,7 @@ mod tests {
     #[test]
     fn only_addressed_cloud_sessions_of_that_agent_are_woken() {
         let present = [
-            presence("claude", "17", "session_01LN7T5LY62KkVpdbiw8YXmY"),
+            presence("claude", "17", "session_01EXAMPLEEXAMPLEEXAMPLEA"),
             presence("claude", "2", "0d6789be-a447-4753-ae49-9247170deded"),
             presence("claude", "3", "session_01AAAAAAAAAAAAAAAAAAAAAA"),
             presence("codex", "17", "session_01BBBBBBBBBBBBBBBBBBBBBB"),
@@ -169,7 +264,7 @@ mod tests {
     #[test]
     fn a_message_queues_one_nudge_with_claude_cloud() {
         use std::os::unix::fs::PermissionsExt;
-        let t = crate::store::tests::Temp::new();
+        let t = Temp::new();
         let seen = t.0.join("seen.txt");
         let fake = t.0.join("claude");
         std::fs::write(
@@ -178,7 +273,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var(ENV, &fake);
+        COMMAND.set(Some(fake.display().to_string()));
         let id = "session_01TESTTESTTESTTESTTESTTE";
         let present = [presence("claude", "17", id)];
         assert_eq!(
@@ -187,7 +282,7 @@ mod tests {
         );
         // A second message straight after does not ring again.
         assert!(wake(&present, "claude", &["17".into()], "messenger").is_empty());
-        std::env::remove_var(ENV);
+        COMMAND.set(None);
         let mut args = String::new();
         for _ in 0..100 {
             args = std::fs::read_to_string(&seen).unwrap_or_default();

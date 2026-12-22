@@ -438,7 +438,7 @@ mod tests {
         let cloud = checked_in(
             &s,
             "claude",
-            "session_01LN7T5LY62KkVpdbiw8YXmY",
+            "session_01EXAMPLEEXAMPLEEXAMPLEA",
             "claude-code-cloud",
             "jksim26/lucid-dream",
             now - 10 * 3600,
