@@ -145,10 +145,23 @@ mod tests {
 
     #[test]
     fn the_machines_own_wake_command_is_never_used_in_tests() {
-        std::env::set_var(ENV, "no-such-command-lucid-dream-test");
-        assert_eq!(command(), None);
-        let present = [presence("claude", "1", A)];
-        assert!(wake(&present, "claude", &["1".into()], "messenger").is_empty());
+        // Set for a second run of this one test, not here, where other tests
+        // are reading the environment.
+        const SET: &str = "no-such-command-lucid-dream-test";
+        if std::env::var(ENV).as_deref() == Ok(SET) {
+            assert_eq!(command(), None);
+            let present = [presence("claude", "1", A)];
+            assert!(wake(&present, "claude", &["1".into()], "messenger").is_empty());
+            return;
+        }
+        let name = "cloud::tests::the_machines_own_wake_command_is_never_used_in_tests";
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .env(ENV, SET)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
     }
 
     #[test]
@@ -269,6 +282,7 @@ mod tests {
         );
         // A second message straight after does not ring again.
         assert!(wake(&present, "claude", &["17".into()], "messenger").is_empty());
+        COMMAND.set(None);
         let mut args = String::new();
         for _ in 0..100 {
             args = std::fs::read_to_string(&seen).unwrap_or_default();
