@@ -167,7 +167,8 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
         .headers()
         .get(header::ORIGIN)
         .and_then(|o| o.to_str().ok())
-        .map(|o| format!(" origin={o}"))
+        // Without spaces it cannot pass for another field of the line.
+        .map(|o| format!(" origin={}", o.replace(char::is_whitespace, "")))
         .unwrap_or_default();
     let response = next.run(request).await;
     let note = response
@@ -184,13 +185,18 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
     response
 }
 
-/// A request path fit for the log: `/mcp/<token>` carries a bearer token in
-/// the path, so it is written without it.
+/// A request path fit for the log: `/mcp/<token>` and `/pair/<code>` carry a
+/// secret in the path, so they are written without it.
 fn loggable_path(path: &str) -> String {
-    match path.strip_prefix("/mcp/") {
-        Some(rest) if !rest.is_empty() => "/mcp/[token]".to_string(),
-        _ => path.to_string(),
+    for (prefix, shown) in [("/mcp/", "/mcp/[token]"), ("/pair/", "/pair/[code]")] {
+        if path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty())
+        {
+            return shown.to_string();
+        }
     }
+    path.to_string()
 }
 
 fn oauth_config(app: &App) -> &oauth::Config {
@@ -687,6 +693,8 @@ mod tests {
     #[test]
     fn the_request_log_never_shows_a_path_token() {
         assert_eq!(loggable_path("/mcp/ld_secret123"), "/mcp/[token]");
+        assert_eq!(loggable_path("/pair/LD-AAAAA-BBBBB"), "/pair/[code]");
+        assert_eq!(loggable_path("/pair"), "/pair");
         assert_eq!(loggable_path("/mcp"), "/mcp");
         assert_eq!(loggable_path("/mcp/"), "/mcp/");
         assert_eq!(loggable_path("/oauth/mcp"), "/oauth/mcp");

@@ -5,6 +5,7 @@
 - The OAuth door's log line names the agent and the step: sign-in or refresh
   at `/oauth/token`, the MCP method and tool at `/oauth/mcp`, and why one was
   refused. No token, argument or answer is written.
+- That log no longer shows the one-time code of a `/pair/<code>` request.
 
 ## 0.27.0 (2026-12-22)
 
