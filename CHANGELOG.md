@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.28.0 (2026-12-22)
+
+- A reply to a message that carried no `from_session` is no longer given to
+  whichever session happens to be listening. It is pushed to no session, stays
+  unread for the agent, and the sender is told the original session is unknown
+  and how to address one. New messages still go to a listening session.
+- A reply follows the session that asked, not its number: a session that has
+  since been given the number does not receive it, and the one that asked gets
+  it if it comes back.
+- `lucid-dream unreached <agent> --root <dir>` lists, as JSON, who receives
+  each unread message, for a webhook script that should start an agent only
+  when nobody does.
+- A webhook call for a message some session already gets no longer uses up the
+  30-second allowance of one for a message nobody gets.
+
 ## 0.27.2 (2026-12-22)
 
 - Running the tests no longer wakes a real Claude cloud session. On a machine

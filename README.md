@@ -583,7 +583,7 @@ grok: woken by webhook
 
 | `session` | Who gets the message |
 | --- | --- |
-| left out | One session: the one being replied to (`re`), otherwise the lowest-numbered one that is listening. The sender is told which. |
+| left out | One session: the one being replied to (`re`), otherwise, for a new message, the lowest-numbered one that is listening. The sender is told which. |
 | `"2"` | That session only |
 | `"1,3"` | Those sessions |
 | `"all"` | Every session of that agent |
@@ -593,6 +593,20 @@ that looks. If the server picked a session and it ends before reading the
 message, any session of that agent may read it. A sender that has a number
 of its own passes it as `from_session`, which is how a reply finds its way
 back to the session that asked.
+
+A reply is never handed to another session just because that one is listening.
+If the message it answers carried no `from_session`, or the session that sent
+it has gone (even if its number now belongs to a new one), the reply is pushed
+to no session and the sender is told why. It stays unread for the agent:
+`messages` without `session` returns it, and a session that names itself is
+told that such replies wait. If the session that asked comes back, it gets it.
+An agent woken by a webhook is still rung for such a reply, unless it has
+sessions that listen.
+
+A script started by a webhook can ask who gets each unread message, as JSON:
+`lucid-dream unreached claude --root <dir>` answers `listening`, `cloud`,
+`unassigned` or `nobody` for each, so it need start something only for
+`nobody`.
 
 A message reaches a listening session within a second. A session counts as listening while its
 waiting hook or channel helper has checked in within the last 90 seconds. A
