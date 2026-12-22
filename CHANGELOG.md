@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.27.0 (2026-12-22)
+
+- Chosen agents can use the tools of one other MCP server on the same machine
+  through lucid-dream, with the address and sign-in they already have. Off
+  unless `.lucid/upstream.json` exists; it lists the agents and the tools, and
+  anything else is refused at the call. See "Tools from another server" in the
+  README.
+
 ## 0.26.5 (2026-12-22)
 
 - Orca bots have no agent name in lucid-dream; to reach one, send to

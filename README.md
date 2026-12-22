@@ -496,6 +496,36 @@ lucid-dream serve --root <memory dir> --bind 127.0.0.1:7881 --only claude/phone
 Never point a tunnel at the main listener. A door never admits a caller without
 its token, and a device token that leaks does not open any door.
 
+### Tools from another server
+
+Another MCP server on the same machine, such as a task list, can be offered to
+chosen agents through the connection they already have, with no second address
+or sign-in. It is off until you write `.lucid/upstream.json` in the memory
+store, which git ignores:
+
+```json
+{
+  "name": "tasks",
+  "url": "http://127.0.0.1:9000/mcp",
+  "token_file": "/path/to/tasks-token",
+  "agents": ["chatgpt"],
+  "tools": ["add_task", "list_tasks"]
+}
+```
+
+- Only the agents listed see those tools or can call them, and only the tools
+  listed pass. A tool with the name of a built-in one is ignored.
+- `url` must be a loopback IP address. The server must answer plain JSON
+  without an MCP session.
+- `token_file` holds that server's bearer token and nothing else; leave it out
+  if the server needs none. Keep the file outside the memory store, readable
+  by you alone.
+- lucid-dream stores nothing that passes. If the other server is stopped its
+  tools drop out of the list, and a call says so within 5 seconds; it is never
+  repeated for you.
+- Changes to the file take effect at once, with no restart. The agent may need
+  to refresh its tool list.
+
 ### Pairing: an agent fetches its own token
 
 Copying a long-lived token into a chat app by hand is the fiddly part of

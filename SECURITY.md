@@ -18,6 +18,11 @@ open a public issue for a vulnerability.
 - **Doors.** A listener started with `--only agent/label` accepts that one
   token and nothing else. Put a tunnel in front of a door, never in front of
   the main listener.
+- **Tools from another server.** Off by default. `.lucid/upstream.json` names
+  the agents and the tools that may pass; a call from any other agent, or to
+  any other tool, is refused. Only an agent proven by its token counts, not
+  one named with `--as`. The other server must be at a loopback address, its
+  token stays in a file of its own and is never logged or put in a reply.
 - **Reads and writes.** Reads refuse absolute paths, `..`, hidden files and
   symlinks that leave the store. Writes only add files to `inbox/`, `logs/`
   and `messages/`.
