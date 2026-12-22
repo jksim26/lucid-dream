@@ -22,6 +22,7 @@ mod store;
 mod tokens;
 mod trust;
 mod upgrade;
+mod upstream;
 mod util;
 mod watchdog;
 mod webhook;

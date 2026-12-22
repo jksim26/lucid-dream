@@ -738,6 +738,43 @@ mod tests {
     }
 
     #[test]
+    fn upstream_tools_reach_chatgpt_but_not_muse_on_the_same_oauth_door() {
+        use crate::oauth::tests::{sign_in, sign_in_at, RESOURCE};
+        use crate::upstream::tests::{configure, serve, todo_list};
+        use serde_json::json;
+        let t = Temp::new();
+        let (url, seen) = serve(Duration::ZERO, todo_list);
+        configure(&t.0, &url);
+        let mut a = app(&t, true, Some(("claude", "phone")));
+        a.oauth = Some(oauth::Config::new(RESOURCE).unwrap());
+        let r = router(a);
+        let ask = |tokens: &Value, method: &str, params: Value| -> Value {
+            let auth = format!("Bearer {}", tokens["access_token"].as_str().unwrap());
+            let headers = [("authorization", auth.as_str())];
+            let got = call(&r, "POST", "/oauth/mcp", &headers, rpc_body(method, params));
+            serde_json::from_str(&got.body).unwrap()
+        };
+        let add = json!({"name": "add_item", "arguments": {"title": "milk"}});
+
+        let (_, muse) = sign_in_at(&t.0, oauth::MUSE_CALLBACK);
+        let list = ask(&muse, "tools/list", json!({}));
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        let refused = ask(&muse, "tools/call", add.clone());
+        assert_eq!(refused["error"]["message"], "unknown tool: add_item");
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (_, chatgpt) = sign_in(&t.0);
+        let list = ask(&chatgpt, "tools/list", json!({}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 13);
+        assert!(tools
+            .iter()
+            .all(|t| t["_meta"]["securitySchemes"][0]["type"] == "oauth2"));
+        let done = ask(&chatgpt, "tools/call", add);
+        assert_eq!(done["result"]["content"][0]["text"], "did add_item");
+    }
+
+    #[test]
     fn chatgpt_signs_in_with_oauth_beside_the_bearer_door() {
         use crate::oauth::tests::{authorize_params, challenge, REDIRECT, RESOURCE, VERIFIER};
         use serde_json::json;
