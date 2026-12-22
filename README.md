@@ -600,8 +600,8 @@ it has gone (even if its number now belongs to a new one), the reply is pushed
 to no session and the sender is told why. It stays unread for the agent:
 `messages` without `session` returns it, and a session that names itself is
 told that such replies wait. If the session that asked comes back, it gets it.
-An agent whose sessions never listen, such as one woken by a webhook, gets
-replies as before.
+An agent woken by a webhook is still rung for such a reply, unless it has
+sessions that listen.
 
 A script started by a webhook can ask who gets each unread message, as JSON:
 `lucid-dream unreached claude --root <dir>` answers `listening`, `cloud`,

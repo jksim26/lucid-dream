@@ -141,14 +141,14 @@ pub fn post(hook: &Hook, body: &Value) -> Result<u16, String> {
 
 /// After a message from `from` to `to` is stored: nudge the recipients that
 /// have a webhook, in the background. Returns who is being nudged. `reached`
-/// says a session already gets this message: such nudges are counted apart,
-/// so that one never uses up the nudge of a message that has nobody.
-pub fn nudge(root: &Path, to: &str, from: &str, reached: bool) -> Vec<String> {
+/// says whether an agent already gets this message: such nudges are counted
+/// apart, so that one never uses up the nudge of a message that has nobody.
+pub fn nudge(root: &Path, to: &str, from: &str, reached: impl Fn(&str) -> bool) -> Vec<String> {
     let hooks = load(&path(root));
     let mut nudged = Vec::new();
     for (agent, hook) in hooks {
         let addressed = agent == to || (to == EVERYONE && agent != from);
-        if !addressed || !due(&agent, reached) {
+        if !addressed || !due(&agent, reached(&agent)) {
             continue;
         }
         let body = payload(&agent, from);
@@ -269,10 +269,10 @@ mod tests {
         // Unique names: the throttle is shared by every test in this process.
         set(&path(&t.0), "wake-a", &url, None).unwrap();
         set(&path(&t.0), "wake-b", "http://127.0.0.1:9/never", None).unwrap();
-        assert_eq!(nudge(&t.0, "wake-a", "claude", false), ["wake-a"]);
+        assert_eq!(nudge(&t.0, "wake-a", "claude", |_| false), ["wake-a"]);
         assert!(handle.join().unwrap().contains("\"to\":\"wake-a\""));
-        assert!(nudge(&t.0, "wake-a", "claude", false).is_empty());
-        assert!(nudge(&t.0, "nobody", "claude", false).is_empty());
+        assert!(nudge(&t.0, "wake-a", "claude", |_| false).is_empty());
+        assert!(nudge(&t.0, "nobody", "claude", |_| false).is_empty());
     }
 
     #[test]
@@ -280,16 +280,16 @@ mod tests {
         let t = Temp::new();
         set(&path(&t.0), "wake-c", "http://127.0.0.1:9/never", None).unwrap();
         set(&path(&t.0), "wake-d", "http://127.0.0.1:9/never", None).unwrap();
-        assert_eq!(nudge(&t.0, EVERYONE, "wake-c", false), ["wake-d"]);
+        assert_eq!(nudge(&t.0, EVERYONE, "wake-c", |_| false), ["wake-d"]);
     }
 
     #[test]
     fn a_nudge_for_a_message_someone_gets_does_not_hold_back_one_nobody_gets() {
         let t = Temp::new();
         set(&path(&t.0), "wake-e", "http://127.0.0.1:9/never", None).unwrap();
-        assert_eq!(nudge(&t.0, "wake-e", "grok", true), ["wake-e"]);
-        assert!(nudge(&t.0, "wake-e", "grok", true).is_empty());
-        assert_eq!(nudge(&t.0, "wake-e", "grok", false), ["wake-e"]);
-        assert!(nudge(&t.0, "wake-e", "grok", false).is_empty());
+        assert_eq!(nudge(&t.0, "wake-e", "grok", |_| true), ["wake-e"]);
+        assert!(nudge(&t.0, "wake-e", "grok", |_| true).is_empty());
+        assert_eq!(nudge(&t.0, "wake-e", "grok", |_| false), ["wake-e"]);
+        assert!(nudge(&t.0, "wake-e", "grok", |_| false).is_empty());
     }
 }

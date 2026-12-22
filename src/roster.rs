@@ -176,7 +176,7 @@ pub struct Inputs<'a> {
 
 /// A session with no device and no folder is an agent announcing itself,
 /// not a session of its own.
-fn is_bare(p: &Presence) -> bool {
+pub fn is_bare(p: &Presence) -> bool {
     p.device.trim().is_empty() && p.project.trim().is_empty()
 }
 

@@ -930,6 +930,16 @@ pub enum Held {
     Gone(String),
 }
 
+impl Held {
+    fn why(asked: Option<String>, key: Option<String>) -> Held {
+        match (asked, key) {
+            (None, _) => Held::Unknown,
+            (Some(asked), None) => Held::Unconfirmed(asked),
+            (Some(asked), Some(_)) => Held::Gone(asked),
+        }
+    }
+}
+
 /// What a message's `re` says about who it answers.
 enum Reply {
     /// It answers nothing its recipient sent.
@@ -1239,12 +1249,20 @@ impl Store {
         let hash = &sha256_hex(text.as_bytes())[..8];
         let at = crate::util::unix_now();
         let reply = self.reply(to, re);
-        // Naming the number a message came from means the session that sent
-        // it, so it is delivered like any reply, not to whoever has the
-        // number now.
+        let asker = |key: &Option<String>| {
+            self.around(to, at)
+                .into_iter()
+                .find(|a| Some(&a.key) == key.as_ref())
+                .map(|a| a.presence.session)
+        };
+        // Naming the number a message came from, or the one its sender has
+        // now, means that session, so it is delivered like any reply and not
+        // to whoever holds the number when it is read.
         let audience = match (audience, &reply) {
-            (Audience::Sessions(named), Reply::To(Some(asked), key))
-                if named == [asked.clone()] && (key.is_some() || self.listens(to)) =>
+            (Audience::Sessions(named), Reply::To(asked, key))
+                if named.len() == 1
+                    && (named.first() == asked.as_ref()
+                        || named.first() == asker(key).as_ref()) =>
             {
                 Audience::Pick
             }
@@ -1261,32 +1279,20 @@ impl Store {
             Audience::Sessions(sessions) => (sessions, false),
             // A message to every agent goes to every session of each.
             Audience::Pick if to == EVERYONE => (Vec::new(), false),
-            Audience::Pick => {
-                let around = self.around(to, at);
-                let listens = around.iter().any(|a| a.listens);
-                match reply {
-                    Reply::To(Some(asked), Some(key)) => {
-                        match around.iter().find(|a| a.key == key) {
-                            Some(asker) => (vec![asker.presence.session.clone()], true),
-                            None => {
-                                held = Some(Held::Gone(asked));
-                                (Vec::new(), true)
-                            }
-                        }
+            Audience::Pick => match reply {
+                Reply::To(asked, key) => {
+                    let session = asker(&key);
+                    if session.is_none() {
+                        held = Some(Held::why(asked, key));
                     }
-                    Reply::To(asked, _) if listens => {
-                        held = Some(asked.map_or(Held::Unknown, Held::Unconfirmed));
-                        (Vec::new(), true)
-                    }
-                    // Its sessions never listen, so nobody is disturbed.
-                    Reply::To(..) => (Vec::new(), false),
-                    // The lowest-numbered session listening right now.
-                    Reply::New => match around.into_iter().find(|a| a.presence.live) {
-                        Some(one) => (vec![one.presence.session], true),
-                        None => (Vec::new(), false),
-                    },
+                    (session.into_iter().collect(), true)
                 }
-            }
+                // The lowest-numbered session listening right now.
+                Reply::New => match self.around(to, at).into_iter().find(|a| a.presence.live) {
+                    Some(one) => (vec![one.presence.session], true),
+                    None => (Vec::new(), false),
+                },
+            },
         };
         let mut body = format!("---\nfrom: {from}\nto: {to}\nat: {}\n", now.iso());
         if let Some(re) = re.map(field).filter(|v| !v.is_empty()) {
@@ -1389,9 +1395,8 @@ impl Store {
                     && found.as_ref().is_none_or(|(t, _)| at > *t)
                 {
                     let held = (sessions == [UNASSIGNED]).then(|| match self.reply(to, re) {
-                        Reply::To(Some(asked), Some(_)) => Held::Gone(asked),
-                        Reply::To(Some(asked), None) => Held::Unconfirmed(asked),
-                        _ => Held::Unknown,
+                        Reply::To(asked, key) => Held::why(asked, key),
+                        Reply::New => Held::Unknown,
                     });
                     found = Some((
                         at,
@@ -2151,28 +2156,35 @@ mod message_tests {
     }
 
     #[test]
-    fn a_reply_to_an_agent_whose_sessions_never_listen_is_delivered_as_before() {
+    fn a_reply_is_held_for_its_agent_even_when_no_session_listens() {
         let t = Temp::new();
         let s = t.store();
-        around(&s, "grok", "g", false);
-        let send = |from, to, re: Option<&str>| {
-            s.send_for(from, None, to, Audience::Pick, "x", re, &Utc::now())
-                .unwrap()
-        };
-        let asked = send("grok", "claude", None).path;
-        let reply = send("claude", "grok", Some(&asked));
-        assert!(reply.held.is_none() && reply.sessions.is_empty());
-        assert_eq!(
-            s.messages_for("grok", Some("1"), false, false)
-                .unwrap()
-                .len(),
-            1
-        );
-        // The same for Claude with no session around starts nothing: what was
-        // started could answer, and be answered, for ever.
+        // Nobody around at all, or only a session that does not listen: a
+        // session that comes along later has no more claim to the reply.
         let asked = ask(&s, None, "question");
-        answer(&s, None, "answer", &asked);
-        assert_eq!(reaches(&s), [Reach::Nobody, Reach::Unassigned]);
+        assert!(answer(&s, None, "first", &asked).held.is_some());
+        assert_eq!(around(&s, "claude", "later", false), "1");
+        assert!(answer(&s, None, "second", &asked).held.is_some());
+        assert!(unread(&s, Some("1")).is_empty());
+        // Starting a session for it would do no good either: what was started
+        // could answer, and be answered, for ever.
+        assert_eq!(reaches(&s), [Reach::Unassigned; 2]);
+        assert_eq!(unread(&s, None).len(), 2);
+    }
+
+    #[test]
+    fn a_reply_by_the_askers_new_number_still_follows_the_asker() {
+        let t = Temp::new();
+        let s = t.store();
+        around(&s, "claude", "asker", true);
+        let asked = ask(&s, Some("1"), "question");
+        s.check_out("claude", "asker").unwrap();
+        assert_eq!(around(&s, "claude", "next", true), "1");
+        assert_eq!(around(&s, "claude", "asker", true), "2");
+        assert_eq!(answer(&s, Some("2"), "answer", &asked).sessions, ["2"]);
+        s.check_out("claude", "asker").unwrap();
+        assert_eq!(around(&s, "claude", "third", true), "2");
+        assert!(unread(&s, Some("2")).is_empty());
     }
 
     #[test]

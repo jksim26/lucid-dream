@@ -413,29 +413,40 @@ fn lessons_block(store: &Store) -> String {
     format!("{LESSONS_MARK}Rules the user's agents learned from things that went wrong; follow them.\n\n{shown}{cut}")
 }
 
-/// Why a reply went to no session, and what its sender can do about it.
-fn held_back(why: &Held) -> String {
-    // With `re`, the old number still means the session that asked.
-    let same = match why {
-        Held::Gone(n) | Held::Unconfirmed(n) => {
-            format!(" (for whichever session is {n} now, leave out `re`)")
-        }
-        Held::Unknown => String::new(),
-    };
-    let why = match why {
-        Held::Unknown => "the message you replied to does not say which session sent it".into(),
-        Held::Unconfirmed(n) => format!(
-            "the message you replied to names session {n}, but it is not recorded which session \
-             had that number then"
+/// Why a reply to `to` went to no session, and what its sender can do about
+/// it, when `to` has sessions to choose from.
+fn held_back(why: &Held, to: &str, sessions: bool) -> String {
+    let (why, number) = match why {
+        Held::Unknown => (
+            "the message you replied to does not say which session sent it".to_string(),
+            None,
         ),
-        Held::Gone(n) => {
-            format!("the session that sent the message you replied to (then {n}) is not around")
-        }
+        Held::Unconfirmed(n) => (
+            format!(
+                "the message you replied to names session {n}, but it is not recorded which \
+                 session had that number then"
+            ),
+            Some(n),
+        ),
+        Held::Gone(n) => (
+            format!("the session that sent the message you replied to (then {n}) is not around"),
+            Some(n),
+        ),
     };
-    format!(
-        "{why}. The reply waits unread and is pushed to no session. To reach one, send it again \
-         with `session` set to its number in `who`{same}"
-    )
+    let mut told = format!("{why}. The reply waits unread until {to} asks for its messages");
+    if sessions {
+        told.push_str(
+            ". To reach a session, send it again with `session` set to its \
+             number in `who`",
+        );
+        // With `re`, the old number still means the session that asked.
+        if let Some(n) = number {
+            told.push_str(&format!(
+                " (for whichever session is {n} now, leave out `re`)"
+            ));
+        }
+    }
+    told
 }
 
 fn call_tool(
@@ -657,7 +668,17 @@ fn call_tool(
                             (list, _) => format!("{to} (session {})", list.join(", ")),
                         };
                         let whom = match &sent.held {
-                            Some(why) => format!("{to}, but to no session: {}", held_back(why)),
+                            Some(why) => format!(
+                                "{to}, but to no session: {}",
+                                held_back(
+                                    why,
+                                    &to,
+                                    store
+                                        .who(unix_now())
+                                        .iter()
+                                        .any(|p| p.agent == to && !crate::roster::is_bare(p))
+                                )
+                            ),
                             None => whom,
                         };
                         if sent.repeated {
@@ -672,11 +693,14 @@ fn call_tool(
                         let mut woken = if sent.held.is_some() && store.listens(&to) {
                             Vec::new()
                         } else {
-                            let reached = store.unread_reach(&to).is_ok_and(|unread| {
-                                unread.iter().any(|(path, reach)| {
-                                    *path == sent.path && *reach != Reach::Nobody
+                            // As things are for each agent that has a webhook.
+                            let reached = |agent: &str| {
+                                store.unread_reach(agent).is_ok_and(|unread| {
+                                    unread.iter().any(|(path, reach)| {
+                                        *path == sent.path && *reach != Reach::Nobody
+                                    })
                                 })
-                            });
+                            };
                             webhook::nudge(store.root(), &to, who, reached)
                         };
                         // Claude cloud sessions are woken by session, not by agent.
@@ -713,30 +737,11 @@ fn call_tool(
                     waiting.join(", ")
                 )
             });
-            // One that did name its session is told of replies that belong to none.
-            let unassigned = match session {
-                Some(_) if !as_json => store.unread_reach(who).map_or(0, |unread| {
-                    unread
-                        .iter()
-                        .filter(|(_, reach)| *reach == Reach::Unassigned)
-                        .count()
-                }),
-                _ => 0,
-            };
-            let hint = hint.or_else(|| {
-                (unassigned > 0).then(|| {
-                    format!(
-                        "{unassigned} unread reply(ies) for {who} belong to no known session. If \
-                         you are waiting for an answer, call `messages` without `session` to \
-                         see them."
-                    )
-                })
-            });
             store
                 .messages_for(who, session.as_deref(), all, !peek)
                 .map(|mut found| {
                     // A program that peeks wakes a session with what it finds.
-                    if as_json && peek && !all {
+                    if as_json && peek && !all && store.listens(who) {
                         found.retain(|m| m.session.as_deref() != Some(UNASSIGNED));
                     }
                     if as_json {
@@ -750,6 +755,28 @@ fn call_tool(
                             .collect();
                         return Value::Array(list).to_string();
                     }
+                    // A session that names itself is told of replies that belong to none.
+                    let unassigned = match session {
+                        Some(_) => store.unread_reach(who).map_or(0, |unread| {
+                            unread
+                                .iter()
+                                .filter(|(path, reach)| {
+                                    *reach == Reach::Unassigned
+                                        && found.iter().all(|m| m.path != *path)
+                                })
+                                .count()
+                        }),
+                        None => 0,
+                    };
+                    let hint = hint.or_else(|| {
+                        (unassigned > 0).then(|| {
+                            format!(
+                                "{unassigned} unread reply(ies) for {who} belong to no known \
+                                 session. If you are waiting for an answer, call `messages` \
+                                 without `session` to see them."
+                            )
+                        })
+                    });
                     if found.is_empty() {
                         return match &hint {
                             Some(hint) => format!("no new messages\n{hint}"),
