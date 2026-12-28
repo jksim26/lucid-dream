@@ -888,7 +888,7 @@ mod tests {
 
         let (_, muse) = sign_in_at(&t.0, oauth::MUSE_CALLBACK);
         let list = ask(&muse, "tools/list", json!({}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
         let refused = ask(&muse, "tools/call", add.clone());
         assert_eq!(refused["error"]["message"], "unknown tool: add_item");
         assert!(seen.lock().unwrap().is_empty());
@@ -896,7 +896,7 @@ mod tests {
         let (_, chatgpt) = sign_in(&t.0);
         let list = ask(&chatgpt, "tools/list", json!({}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         assert!(tools
             .iter()
             .all(|t| t["_meta"]["securitySchemes"][0]["type"] == "oauth2"));
@@ -1430,7 +1430,7 @@ mod tests {
         assert_eq!(init["result"]["capabilities"]["events"], json!({}));
         assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
         let (_, tools) = rpc(&url, Some(&claude), "tools/list", Value::Null);
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 12);
 
         let (status, list) = rpc(&url, Some(&claude), "events/list", json!({}));
         assert_eq!(status, 200);

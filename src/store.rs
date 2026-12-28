@@ -232,7 +232,7 @@ pub struct Store {
 }
 
 /// One line, bounded: safe as a frontmatter value.
-fn field(value: &str) -> String {
+pub fn field(value: &str) -> String {
     value
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -242,7 +242,7 @@ fn field(value: &str) -> String {
         .collect()
 }
 
-fn check_text(text: &str) -> Result<&str, StoreError> {
+pub fn check_text(text: &str) -> Result<&str, StoreError> {
     let text = text.trim();
     if text.is_empty() {
         return Err(StoreError::Invalid("text is empty".into()));
@@ -730,7 +730,14 @@ impl Store {
             .and_then(|path| page(path))
     }
 
-    fn create(&self, rel: &str, body: &str, replace: bool) -> Result<(), StoreError> {
+    /// Whether a file the store itself names exists.
+    pub fn has(&self, rel: &str) -> bool {
+        self.root.join(rel).is_file()
+    }
+
+    /// Write a file the store itself names; without `replace`, only if there
+    /// is none yet.
+    pub fn create(&self, rel: &str, body: &str, replace: bool) -> Result<(), StoreError> {
         let path = self.root.join(rel);
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -1762,6 +1769,21 @@ impl Store {
             .into_iter()
             .map(|a| a.presence)
             .collect()
+    }
+
+    /// What tells the session now numbered `number` from any that had or will
+    /// have that number.
+    pub fn session_key(&self, agent: &str, number: &str) -> Option<String> {
+        let around = self.around(agent, crate::util::unix_now());
+        let one = around.into_iter().find(|a| a.presence.session == number)?;
+        Some(one.key)
+    }
+
+    /// The number the session with this key has now, if it is around.
+    pub fn session_with_key(&self, agent: &str, key: &str) -> Option<String> {
+        let around = self.around(agent, crate::util::unix_now());
+        let one = around.into_iter().find(|a| a.key == key)?;
+        Some(one.presence.session)
     }
 
     /// The sessions of one agent, as `who` lists them.

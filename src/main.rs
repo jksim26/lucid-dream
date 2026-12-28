@@ -8,6 +8,7 @@ mod doctor;
 mod dream;
 mod eval;
 mod events;
+mod handoff;
 mod hooks;
 mod http;
 mod import;
