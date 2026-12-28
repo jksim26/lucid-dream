@@ -43,7 +43,7 @@ const MAX_HIT_CHARS: usize = 300;
 const SEARCHABLE: [&str; 2] = ["md", "txt"];
 /// The deeper layer: what has been processed or is only evidence. A search
 /// leaves these out unless it is asked to go deep.
-const DEEP_DIRS: [&str; 3] = ["archive/", "logs/", "messages/"];
+const DEEP_DIRS: [&str; 4] = ["archive/", "logs/", "messages/", "handoffs/"];
 /// The most one call may add to a session's record.
 pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 
@@ -89,6 +89,89 @@ pub struct Hit {
     pub path: String,
     pub line: usize,
     pub text: String,
+    /// Which of the search's terms the line holds, by their position.
+    terms: Vec<usize>,
+}
+
+/// What a search found: the lines to show, and what there was no room for.
+pub struct Search {
+    pub hits: Vec<Hit>,
+    /// Matching lines that are not among `hits`.
+    pub left_out: usize,
+    /// Files that match but have no line among `hits`, best first.
+    pub unseen: Vec<String>,
+}
+
+/// A file that matches a search.
+struct Matched {
+    path: String,
+    /// How many of the search's terms the file holds.
+    terms: usize,
+    hits: Vec<Hit>,
+}
+
+/// The lines each file may show before any file shows more, so that one long
+/// page cannot take all the room.
+const LINES_EACH: usize = 5;
+
+/// How many words of its own name a search spells out for a note or wiki
+/// page: 2 for `wiki/claude-trading.md` in "claude trading rules". Zero
+/// unless the whole name is there.
+fn named_by(words: &[String], path: &str) -> usize {
+    if !(path.starts_with("wiki/") || path.starts_with("notes/")) {
+        return 0;
+    }
+    let stem = Path::new(path).file_stem().and_then(|s| s.to_str());
+    let name = slug(stem.unwrap_or(""));
+    let parts: Vec<&str> = name.split('-').collect();
+    if parts.iter().all(|part| words.iter().any(|w| w == part)) {
+        parts.len()
+    } else {
+        0
+    }
+}
+
+/// Choose at most `limit` lines from `found`, best file first: a few from
+/// each file, then more from the best ones while there is room. Within a file
+/// a line counts for more the rarer its terms are there, so the one line with
+/// the answer beats thirty that repeat a common word; the chosen lines are
+/// shown in the file's own order.
+fn choose(found: Vec<Matched>, limit: usize) -> Search {
+    let mut room = limit;
+    let mut shares: Vec<usize> = Vec::with_capacity(found.len());
+    for file in &found {
+        let share = file.hits.len().min(LINES_EACH).min(room);
+        room -= share;
+        shares.push(share);
+    }
+    for (file, share) in found.iter().zip(&mut shares) {
+        let more = (file.hits.len() - *share).min(room);
+        room -= more;
+        *share += more;
+    }
+    let mut out = Search {
+        hits: Vec::new(),
+        left_out: 0,
+        unseen: Vec::new(),
+    };
+    for (mut file, share) in found.into_iter().zip(shares) {
+        out.left_out += file.hits.len() - share;
+        if share == 0 {
+            out.unseen.push(file.path);
+            continue;
+        }
+        let mut lines_with: std::collections::HashMap<usize, f32> = Default::default();
+        for term in file.hits.iter().flat_map(|h| &h.terms) {
+            *lines_with.entry(*term).or_default() += 1.0;
+        }
+        let worth = |h: &Hit| h.terms.iter().map(|t| 1.0 / lines_with[t]).sum::<f32>();
+        // Stable: lines worth the same stay in the file's order.
+        file.hits.sort_by(|a, b| worth(b).total_cmp(&worth(a)));
+        file.hits.truncate(share);
+        file.hits.sort_by_key(|h| h.line);
+        out.hits.extend(file.hits);
+    }
+    out
 }
 
 /// What a note is. A lesson is a rule learned from something that went wrong;
@@ -205,7 +288,8 @@ pub fn query_terms(query: &str) -> Vec<String> {
     terms
 }
 
-/// True for a file in the deeper layer: the archive, session logs, messages.
+/// True for a file in the deeper layer: the archive, session logs, messages
+/// and hand-offs.
 pub fn is_deep(rel: &str) -> bool {
     let rel = rel.to_lowercase();
     DEEP_DIRS.iter().any(|deep| rel.starts_with(deep))
@@ -663,12 +747,7 @@ impl Store {
         Ok(())
     }
 
-    /// Case-insensitive text search under `dir`. `query` may hold several
-    /// words or alternatives separated by spaces or commas ("release deploy
-    /// ship"), with a phrase in double quotes kept whole; a line matches when
-    /// it contains any of them, and files that match more of them come
-    /// first. With no `dir` and `deep` false, only working memory is
-    /// searched: the archive, logs and messages are the deeper layer.
+    /// `search_counted`, for a caller that wants only the lines.
     pub fn search(
         &self,
         query: &str,
@@ -677,13 +756,30 @@ impl Store {
         deep: bool,
         sealed: bool,
     ) -> Result<Vec<Hit>, StoreError> {
-        let terms = query_terms(query);
-        let found = self.scan(&terms, dir, limit, deep, sealed)?;
-        Ok(found
-            .into_iter()
-            .flat_map(|(_, hits)| hits)
-            .take(limit)
-            .collect())
+        self.search_counted(query, dir, limit, deep, sealed)
+            .map(|found| found.hits)
+    }
+
+    /// Case-insensitive text search under `dir`. `query` may hold several
+    /// words or alternatives separated by spaces or commas ("release deploy
+    /// ship"), with a phrase in double quotes kept whole; a line matches when
+    /// it contains any of them. A page the query names comes first, then
+    /// files that match more of the terms. With no `dir` and `deep` false,
+    /// only working memory is searched: the archive, logs, messages and
+    /// hand-offs are the deeper layer.
+    pub fn search_counted(
+        &self,
+        query: &str,
+        dir: &str,
+        limit: usize,
+        deep: bool,
+        sealed: bool,
+    ) -> Result<Search, StoreError> {
+        let mut found = self.scan(&query_terms(query), dir, deep, sealed)?;
+        let words: Vec<String> = slug(query).split('-').map(str::to_string).collect();
+        // Stable: the order `scan` gave holds within each group.
+        found.sort_by_key(|file| std::cmp::Reverse(named_by(&words, &file.path)));
+        Ok(choose(found, limit))
     }
 
     /// True when working memory answers `query`: one of its files holds at
@@ -696,26 +792,25 @@ impl Store {
             return Ok(false);
         }
         let needed = terms.len().div_ceil(2);
-        let found = self.scan(&terms, "", 1, false, sealed)?;
-        Ok(found.first().is_some_and(|(matched, _)| *matched >= needed))
+        let found = self.scan(&terms, "", false, sealed)?;
+        Ok(found.first().is_some_and(|file| file.terms >= needed))
     }
 
     /// Every file under `dir` that holds any of `terms`, with how many of the
-    /// terms it holds and up to `limit` of its matching lines, best first.
+    /// terms it holds and its matching lines, best first.
     fn scan(
         &self,
         terms: &[String],
         dir: &str,
-        limit: usize,
         deep: bool,
         sealed: bool,
-    ) -> Result<Vec<(usize, Vec<Hit>)>, StoreError> {
+    ) -> Result<Vec<Matched>, StoreError> {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
         if !self.scan_only {
             if let Some(index) = crate::index::for_root(&self.root) {
-                match self.indexed(&index, terms, dir, limit, deep, sealed) {
+                match self.indexed(&index, terms, dir, deep, sealed) {
                     Ok(found) => return Ok(found),
                     // A path error is the caller's; anything else falls back to the scan.
                     Err(IndexedError::Store(e)) => return Err(e),
@@ -731,8 +826,7 @@ impl Store {
         let mut files = Vec::new();
         self.walk(&start, &mut files)?;
         files.sort();
-        // (how many of the terms the file matched, its hits)
-        let mut found: Vec<(usize, Vec<Hit>)> = Vec::new();
+        let mut found: Vec<Matched> = Vec::new();
         for file in files {
             if !searchable(&file) || (sealed && is_record(&file)) {
                 continue;
@@ -749,27 +843,32 @@ impl Store {
             let mut hits = Vec::new();
             for (i, line) in text.lines().enumerate() {
                 let line_lower = line.to_lowercase();
-                let mut hit = false;
+                let mut held = Vec::new();
                 for (n, term) in terms.iter().enumerate() {
                     if line_lower.contains(term.as_str()) {
                         matched[n] = true;
-                        hit = true;
+                        held.push(n);
                     }
                 }
-                if hit && hits.len() < limit {
+                if !held.is_empty() {
                     hits.push(Hit {
                         path: rel.clone(),
                         line: i + 1,
                         text: line.trim().chars().take(MAX_HIT_CHARS).collect(),
+                        terms: held,
                     });
                 }
             }
             if !hits.is_empty() {
-                found.push((matched.iter().filter(|m| **m).count(), hits));
+                found.push(Matched {
+                    path: rel,
+                    terms: matched.iter().filter(|m| **m).count(),
+                    hits,
+                });
             }
         }
         // Stable: files that match equally stay in path order.
-        found.sort_by_key(|file| std::cmp::Reverse(file.0));
+        found.sort_by_key(|file| std::cmp::Reverse(file.terms));
         Ok(found)
     }
 
@@ -781,10 +880,9 @@ impl Store {
         index: &crate::index::Index,
         terms: &[String],
         dir: &str,
-        limit: usize,
         deep: bool,
         sealed: bool,
-    ) -> Result<Vec<(usize, Vec<Hit>)>, IndexedError> {
+    ) -> Result<Vec<Matched>, IndexedError> {
         let start = self.resolve(dir).map_err(IndexedError::Store)?;
         // Looking for changed files means visiting every file, so it is done
         // at most every few seconds, and at once after the server wrote one.
@@ -844,7 +942,7 @@ impl Store {
             for (i, line) in piece.text.lines().enumerate() {
                 let lower = line.to_lowercase();
                 let mut line_stems: Option<Vec<String>> = None;
-                let mut hit = false;
+                let mut held = Vec::new();
                 for (n, term) in terms.iter().enumerate() {
                     let found = lower.contains(term.as_str())
                         || stemmed[n].as_ref().is_some_and(|stems| {
@@ -853,42 +951,36 @@ impl Store {
                         });
                     if found {
                         file.matched[n] = true;
-                        hit = true;
+                        held.push(n);
                     }
                 }
-                if hit {
+                if !held.is_empty() {
                     file.hits.push(Hit {
                         path: piece.path.clone(),
                         line: piece.line + i,
                         text: line.trim().chars().take(MAX_HIT_CHARS).collect(),
+                        terms: held,
                     });
                 }
             }
         }
-        let mut ranked: Vec<(usize, f32, String, Vec<Hit>)> = by_file
+        let mut ranked: Vec<(f32, Matched)> = by_file
             .into_iter()
             .filter(|(_, f)| !f.hits.is_empty())
             .map(|(path, mut f)| {
                 f.hits.sort_by_key(|h| h.line);
                 f.hits.dedup_by_key(|h| h.line);
-                f.hits.truncate(limit);
-                (
-                    f.matched.iter().filter(|m| **m).count(),
-                    f.best,
-                    path,
-                    f.hits,
-                )
+                let terms = f.matched.iter().filter(|m| **m).count();
+                let hits = f.hits;
+                (f.best, Matched { path, terms, hits })
             })
             .collect();
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.total_cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
+        ranked.sort_by(|(best_a, a), (best_b, b)| {
+            (b.terms.cmp(&a.terms))
+                .then(best_b.total_cmp(best_a))
+                .then_with(|| a.path.cmp(&b.path))
         });
-        Ok(ranked
-            .into_iter()
-            .map(|(n, _, _, hits)| (n, hits))
-            .collect())
+        Ok(ranked.into_iter().map(|(_, file)| file).collect())
     }
 }
 
@@ -2610,7 +2702,8 @@ pub mod tests {
         let s = t.store();
         let hits = s.search("RUST", "", 10, false, false).unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!((hits[1].path.as_str(), hits[1].line), ("notes/rust.md", 1));
+        // The page the search names comes before the index that lists it.
+        assert_eq!((hits[0].path.as_str(), hits[0].line), ("notes/rust.md", 1));
         assert_eq!(s.search("rust", "", 1, false, false).unwrap().len(), 1);
         assert!(s.search("  ", "", 10, false, false).unwrap().is_empty());
         assert!(s.search(" , ", "", 10, false, false).unwrap().is_empty());
@@ -2642,6 +2735,50 @@ pub mod tests {
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         // z.md matches all three words, a.md one: z.md first despite its name.
         assert_eq!(paths, ["wiki/z.md", "wiki/z.md", "wiki/a.md"]);
+    }
+
+    /// A search that named lucid-dream once returned 50 lines from four long
+    /// pages about other things and none from the lucid-dream page.
+    #[test]
+    fn long_pages_do_not_crowd_out_the_page_a_search_names() {
+        let t = Temp::new();
+        fs::create_dir_all(t.0.join("wiki")).unwrap();
+        for page in ["bim", "contest", "trading", "user"] {
+            let body = "The paid product has a price for customers.\n".repeat(30);
+            fs::write(t.0.join(format!("wiki/{page}.md")), body).unwrap();
+        }
+        fs::write(
+            t.0.join("wiki/lucid-dream.md"),
+            format!(
+                "# lucid-dream\n{}A shared memory for a personal user, not a team.\n",
+                "Lucid-dream had a release.\n".repeat(30)
+            ),
+        )
+        .unwrap();
+        let query = "lucid-dream paid product price customers \"personal user\"";
+        for s in [t.store(), t.store().scanning()] {
+            let found = s.search_counted(query, "", 50, false, false).unwrap();
+            assert_eq!(found.hits.len(), 50);
+            // The page the search names comes first, and its best line is kept
+            // though thirty weaker ones stand before it.
+            assert_eq!(found.hits[0].path, "wiki/lucid-dream.md");
+            assert!(found.hits.iter().any(|h| h.text.contains("personal user")));
+            // Every page has a say, and the answer owns up to what it left out.
+            for page in ["bim", "contest", "trading", "user"] {
+                let path = format!("wiki/{page}.md");
+                assert!(found.hits.iter().filter(|h| h.path == path).count() >= 5);
+            }
+            assert_eq!(found.left_out, 32 + 4 * 30 - 50);
+            // With room for one page only, the pages with no line are named.
+            let few = s.search_counted(query, "", 5, false, false).unwrap();
+            assert!(few.hits.iter().all(|h| h.path == "wiki/lucid-dream.md"));
+            assert_eq!(few.unseen.len(), 4);
+        }
+        // Naming a page does not make a weak match count as an answer.
+        assert!(!t
+            .store()
+            .working_answers("bim one two three", false)
+            .unwrap());
     }
 
     #[test]

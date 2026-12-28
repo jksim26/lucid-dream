@@ -236,7 +236,7 @@ fn tools() -> Value {
         },
         {
             "name": "search",
-            "description": "Case-insensitive text search of working memory: the index, notes, wiki pages and notes not yet merged. It matches words, not meaning, so give several likely words separated by spaces or commas (\"release deploy ship\"), with a phrase in double quotes to match it whole; files matching more of them come first. Returns path:line: text for each match.",
+            "description": "Case-insensitive text search of working memory: the index, notes, wiki pages and notes not yet merged. It matches words, not meaning, so give several likely words separated by spaces or commas (\"release deploy ship\"), with a phrase in double quotes to match it whole; a page the search names comes first, then files matching more of the words. Returns path:line: text, at first a few lines per file so that one long page cannot hide the others, and says when matches were left out.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -413,6 +413,40 @@ fn lessons_block(store: &Store) -> String {
     format!("{LESSONS_MARK}Rules the user's agents learned from things that went wrong; follow them.\n\n{shown}{cut}")
 }
 
+/// Most pages a cut search names as having matches it does not show.
+const MAX_UNSEEN: usize = 10;
+
+/// A search's lines as `path:line: text`, and what was left out, if anything.
+fn found_lines(found: &crate::store::Search) -> String {
+    let mut out = found
+        .hits
+        .iter()
+        .map(|h| format!("{}:{}: {}", h.path, h.line, h.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if found.left_out > 0 {
+        out.push_str(&format!(
+            "\n\n({} more matching lines are not shown; use fewer or rarer words, `dir`, or a \
+             higher `limit`",
+            found.left_out
+        ));
+        if !found.unseen.is_empty() {
+            let named: Vec<&str> = (found.unseen.iter().take(MAX_UNSEEN))
+                .map(String::as_str)
+                .collect();
+            out.push_str(&format!(
+                ". Files that match but have no line above: {}",
+                named.join(", ")
+            ));
+            if found.unseen.len() > MAX_UNSEEN {
+                out.push_str(&format!(" and {} more", found.unseen.len() - MAX_UNSEEN));
+            }
+        }
+        out.push(')');
+    }
+    out
+}
+
 /// Why a reply to `to` went to no session, and what its sender can do about
 /// it; `sessions` says whether `to` has any to choose from.
 fn held_back(why: &Held, to: &str, sessions: bool) -> String {
@@ -535,15 +569,10 @@ fn call_tool(
             let (dir, deep) = (text("dir"), args.get("deep") == Some(&Value::Bool(true)));
             let query = required("query")?;
             let reason = text("reason").trim().to_string();
-            let lines = |hits: &[crate::store::Hit]| {
-                hits.iter()
-                    .map(|h| format!("{}:{}: {}", h.path, h.line, h.text))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
             store
-                .search(&query, &dir, limit, deep, sealed)
-                .and_then(|hits| {
+                .search_counted(&query, &dir, limit, deep, sealed)
+                .and_then(|found| {
+                    let hits = &found.hits;
                     if hits.is_empty() && dir.trim().is_empty() && !deep {
                         return Ok(
                             "no matches in working memory; try other words separated by \
@@ -561,17 +590,18 @@ fn call_tool(
                         if !reason.is_empty() {
                             // A search is never lost because its note could not be written.
                             let _ = store.deep_searched(who, &query, &reason, &Utc::now());
-                            return Ok(format!("{DEEP_REASON}\n\n{}", lines(&hits)));
+                            return Ok(format!("{DEEP_REASON}\n\n{}", found_lines(&found)));
                         }
                         if store.working_answers(&query, sealed)? {
-                            let working = store.search(&query, "", limit, false, sealed)?;
-                            return Ok(format!("{DEEP_HELD}\n\n{}", lines(&working)));
+                            let working =
+                                store.search_counted(&query, "", limit, false, sealed)?;
+                            return Ok(format!("{DEEP_HELD}\n\n{}", found_lines(&working)));
                         }
                         let working = store.search(&query, "", 1, false, sealed)?;
                         let why = if working.is_empty() { DEEP_EMPTY } else { DEEP_WEAK };
-                        return Ok(format!("{why}\n\n{}", lines(&hits)));
+                        return Ok(format!("{why}\n\n{}", found_lines(&found)));
                     }
-                    Ok(lines(&hits))
+                    Ok(found_lines(&found))
                 })
         }
         "remember" => {
