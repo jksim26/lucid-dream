@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.29.0 (2026-12-28)
+
+- Hand-offs: the new `handoff` tool leaves work that one agent claims and
+  marks done. Of several that claim at once, one gets it; a claim lapses after
+  24 hours; the result goes back to the session that left the work. Work
+  waiting for an agent is shown with its index.
+- lucid-dream can run on a server with no home computer: `serve --public` puts
+  every agent at one HTTPS address, each treated as through a door, and
+  `cloud/` has a container that also runs the nightly dream. There is now a
+  release for Linux on ARM.
+- `/view` shows the memory in a browser, read-only. `lucid-dream view` prints
+  the one-time code to sign in with.
+- One long page no longer fills a search's results. A page named by the query
+  comes first, each file shows at most its five best lines, and the answer
+  says when matches were left out.
+
 ## 0.28.0 (2026-12-22)
 
 - A reply to a message that carried no `from_session` is no longer given to

@@ -24,6 +24,10 @@ jobs:
           - os: ubuntu-latest
             file: target/release/lucid-dream
             asset: lucid-dream-linux-x64
+          # For small cloud servers, many of which are ARM (see cloud/).
+          - os: ubuntu-24.04-arm
+            file: target/release/lucid-dream
+            asset: lucid-dream-linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

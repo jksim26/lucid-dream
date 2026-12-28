@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::store::Store;
 use crate::tokens::Tokens;
-use crate::{mcp, oauth};
+use crate::{mcp, oauth, view};
 
 /// The voice of a caller on this machine when no tokens have been issued.
 pub const LOCAL: &str = "local";
@@ -31,9 +31,20 @@ pub struct App {
     /// and nothing else. Put a tunnel in front of a door, never in front of
     /// the main listener.
     pub only: Option<(String, String)>,
+    /// A server on the internet with no private side (`--public`): one
+    /// address for every agent, behind HTTPS. Any issued token is accepted,
+    /// and its holder gets what it would get through a door.
+    pub public: bool,
     /// Sign-in for direct ChatGPT and Muse connections: `/oauth/mcp` and the
     /// OAuth endpoints, on one door only. `/mcp` keeps its bearer token.
     pub oauth: Option<oauth::Config>,
+}
+
+impl App {
+    /// Whether callers here come from the internet, as through a door.
+    fn outside(&self) -> bool {
+        self.public || self.only.is_some()
+    }
 }
 
 /// Serve several listeners from one process: the main one and a door per
@@ -51,6 +62,14 @@ pub fn serve_all(listeners: Vec<(SocketAddr, App)>) -> Result<(), String> {
                      agent with `lucid-dream brief {agent}` or `lucid-dream pair {agent}`"
                 );
             }
+            // The same for a public server: it starts, so that the first token
+            // can be made beside it, and admits nobody until then.
+            None if app.public && tokens.is_empty() => {
+                eprintln!(
+                    "lucid-dream: no tokens yet, so nobody is admitted; make one with \
+                     `lucid-dream token add <agent>`"
+                );
+            }
             None if !app.loopback && tokens.is_empty() => {
                 return Err(format!(
                     "refusing to listen on {addr} with no tokens; run `lucid-dream token add <agent>` \
@@ -61,6 +80,7 @@ pub fn serve_all(listeners: Vec<(SocketAddr, App)>) -> Result<(), String> {
         }
         let scope = match &app.only {
             Some((agent, label)) => format!(" (door for {agent}/{label} only)"),
+            None if app.public => " (public: put HTTPS in front of it)".to_string(),
             None => String::new(),
         };
         eprintln!(
@@ -112,6 +132,15 @@ fn router(app: App) -> Router {
         .route("/pair", post(post_pair))
         .route("/pair/{code}", get(get_pair))
         .route("/health", get(|| async { "ok" }));
+    // The owner's browsing page, but not on a door: that is one agent's.
+    if app.only.is_none() {
+        router = router
+            .route("/view", get(get_view).post(post_view))
+            .route("/view/out", post(post_view_out))
+            .route("/view/search", get(get_view_search))
+            .route("/view/dir/{dir}", get(get_view_dir))
+            .route("/view/page/{*path}", get(get_view_page));
+    }
     if app.oauth.is_some() {
         router = router
             .route(
@@ -227,6 +256,124 @@ async fn post_register(body: Bytes) -> Response {
 
 fn form(bytes: &[u8]) -> Vec<(String, String)> {
     url::form_urlencoded::parse(bytes).into_owned().collect()
+}
+
+/// A page of the browsing view. It has no script and loads nothing.
+fn view_page(status: StatusCode, page: String) -> Response {
+    let mut response = html(status, page);
+    let policy = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+                  base-uri 'none'; frame-ancestors 'none'";
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(policy),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// Back to the browsing page, with a cookie set or cleared.
+fn view_home(cookie: String) -> Response {
+    let headers = [
+        (header::LOCATION, "/view".to_string()),
+        (header::SET_COOKIE, cookie),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    (StatusCode::SEE_OTHER, headers).into_response()
+}
+
+fn view_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(view::COOKIE)?.strip_prefix('='))
+}
+
+/// Answer with `make`'s page if the browser is signed in, else ask it to.
+fn viewed(app: &App, headers: &HeaderMap, make: impl FnOnce() -> (StatusCode, String)) -> Response {
+    let root = app.store.root();
+    if !view_cookie(headers).is_some_and(|value| view::signed_in(root, value)) {
+        return view_page(StatusCode::UNAUTHORIZED, view::login_page(false));
+    }
+    let (status, page) = tokio::task::block_in_place(make);
+    view_page(status, page)
+}
+
+async fn get_view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    viewed(&app, &headers, || (StatusCode::OK, view::home(&app.store)))
+}
+
+async fn post_view(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let form = form(&body);
+    let code = form.iter().find(|(k, _)| k == "code");
+    match code.and_then(|(_, code)| view::sign_in(app.store.root(), code)) {
+        Some(value) => {
+            eprintln!("lucid-dream: a browser signed in to /view");
+            view_home(view::cookie(&value, app.public))
+        }
+        None => view_page(StatusCode::FORBIDDEN, view::login_page(true)),
+    }
+}
+
+async fn post_view_out(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(value) = view_cookie(&headers) {
+        if let Err(e) = view::sign_out(app.store.root(), Some(value)) {
+            eprintln!("lucid-dream: could not end a /view session: {e}");
+        }
+    }
+    view_home(view::cookie("", app.public))
+}
+
+async fn get_view_search(
+    State(app): State<Arc<App>>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let query = form(query.unwrap_or_default().as_bytes());
+    let get = |key: &str| query.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v);
+    viewed(&app, &headers, || {
+        let deep = get("deep") == "1";
+        let page = view::search(&app.store, get("q"), deep, app.outside());
+        (StatusCode::OK, page)
+    })
+}
+
+async fn get_view_dir(
+    State(app): State<Arc<App>>,
+    Path(dir): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    viewed(&app, &headers, || {
+        match view::folder(&app.store, &dir, app.outside()) {
+            Some(page) => (StatusCode::OK, page),
+            None => (
+                StatusCode::NOT_FOUND,
+                view::not_found("There is no such folder."),
+            ),
+        }
+    })
+}
+
+async fn get_view_page(
+    State(app): State<Arc<App>>,
+    Path(path): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let query = form(query.unwrap_or_default().as_bytes());
+    let from = query.iter().find(|(k, _)| k == "from");
+    let from = from.and_then(|(_, v)| v.parse().ok()).unwrap_or(1);
+    viewed(&app, &headers, || {
+        match view::file(&app.store, &path, app.outside(), from) {
+            Ok(page) => (StatusCode::OK, page),
+            Err(e) => (StatusCode::NOT_FOUND, view::not_found(&e.to_string())),
+        }
+    })
 }
 
 fn html(status: StatusCode, page: String) -> Response {
@@ -433,9 +580,9 @@ fn pair(app: &App, headers: &HeaderMap, code: &str) -> Response {
             // Behind a tunnel the Host header is the public name, which gives
             // the caller its endpoint without anyone typing it.
             if let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
-                let scheme = if app.only.is_some() { "https" } else { "http" };
+                let scheme = if app.outside() { "https" } else { "http" };
                 reply["mcp"] = Value::String(format!("{scheme}://{host}/mcp"));
-                if app.only.is_some() {
+                if app.outside() {
                     // For a client that can only be given an address.
                     reply["mcp_with_token"] =
                         Value::String(format!("{scheme}://{host}/mcp/{}", paired.token));
@@ -471,14 +618,14 @@ async fn post_mcp(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) 
 }
 
 /// For a client that cannot send a header: the token is the last part of the
-/// URL. Doors only, so the main listener never takes a secret from a URL.
+/// URL. Doors and a public server only, so the main listener never takes a secret from a URL.
 async fn post_mcp_with_path_token(
     State(app): State<Arc<App>>,
     Path(token): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if app.only.is_none() {
+    if !app.outside() {
         return StatusCode::NOT_FOUND.into_response();
     }
     tokio::task::block_in_place(|| respond(&app, &headers, Some(&token), &body))
@@ -498,7 +645,7 @@ async fn get_mcp_with_path_token(
     Path(token): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if app.only.is_none() {
+    if !app.outside() {
         return StatusCode::NOT_FOUND.into_response();
     }
     listen(&app, &headers, Some(&token))
@@ -558,7 +705,7 @@ fn respond(app: &App, headers: &HeaderMap, path_token: Option<&str>, body: &[u8]
         let reply = mcp::error(Value::Null, -32700, "parse error");
         return (StatusCode::BAD_REQUEST, Json(reply)).into_response();
     };
-    match mcp::handle_from(&app.store, &who, app.only.is_some(), app.loopback, &msg) {
+    match mcp::handle_from(&app.store, &who, app.outside(), app.loopback, &msg) {
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -593,7 +740,7 @@ fn identify(app: &App, headers: &HeaderMap, path_token: Option<&str>) -> Caller 
         }
         (Some(_), _) => Caller::Nobody,
         (None, Some((agent, _))) => Caller::Agent(agent.to_string()),
-        (None, None) if tokens.is_empty() && app.loopback => Caller::Local,
+        (None, None) if tokens.is_empty() && app.loopback && !app.public => Caller::Local,
         (None, None) => Caller::Nobody,
     }
 }
@@ -621,6 +768,7 @@ mod tests {
     use super::*;
     use crate::store::tests::Temp;
     use crate::tokens::{self, DEFAULT_LABEL};
+    use crate::trust;
 
     fn with(name: header::HeaderName, value: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -643,6 +791,7 @@ mod tests {
             loopback,
             only: only.map(|(a, l)| (a.to_string(), l.to_string())),
             oauth: None,
+            public: false,
         }
     }
 
@@ -691,6 +840,106 @@ mod tests {
     fn rpc_body(method: &str, params: Value) -> String {
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
             .to_string()
+    }
+
+    #[test]
+    fn a_public_server_takes_any_token_and_seals_like_a_door() {
+        use serde_json::json;
+        let t = Temp::new();
+        let mut a = app(&t, false, None);
+        a.public = true;
+        // With no tokens nobody is let in, even from this machine.
+        assert_eq!(identify3(&a, &HeaderMap::new()), Caller::Nobody);
+        a.loopback = true;
+        assert_eq!(identify3(&a, &HeaderMap::new()), Caller::Nobody);
+        a.loopback = false;
+        let claude = Tokens::add(&tokens::path(&t.0), "claude", DEFAULT_LABEL).unwrap();
+        let grok = Tokens::add(&tokens::path(&t.0), "grok", DEFAULT_LABEL).unwrap();
+        std::fs::create_dir_all(t.0.join("logs/2026-01-01")).unwrap();
+        std::fs::write(t.0.join("logs/2026-01-01/a.record.md"), "All of it.\n").unwrap();
+        let r = router(a);
+        let read = |uri: &str, auth: &str| {
+            let args =
+                json!({"name": "read", "arguments": {"path": "logs/2026-01-01/a.record.md"}});
+            let headers = [("authorization", auth)];
+            let headers = if auth.is_empty() {
+                &headers[..0]
+            } else {
+                &headers
+            };
+            call(&r, "POST", uri, headers, rpc_body("tools/call", args))
+        };
+        let sealed = read("/mcp", &format!("Bearer {claude}"));
+        assert!(sealed.body.contains("session records are not available"));
+        trust::add(&trust::path(&t.0), "claude").unwrap();
+        assert!(read("/mcp", &format!("Bearer {claude}"))
+            .body
+            .contains("All of it."));
+        // An app that can only be given an address has its token there.
+        let by_path = read(&format!("/mcp/{grok}"), "");
+        assert!(by_path.body.contains("session records are not available"));
+        assert_eq!(read("/mcp/wrong", "").status, StatusCode::UNAUTHORIZED);
+        assert_eq!(read("/mcp", "").status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn the_browsing_page_needs_a_code_and_is_not_on_a_door() {
+        let t = Temp::new();
+        let door = router(app(&t, true, Some(("grok", DEFAULT_LABEL))));
+        assert_eq!(call(&door, "GET", "/view", &[], "".into()).status, 404);
+        let mut a = app(&t, false, None);
+        a.public = true;
+        let r = router(a);
+        for uri in [
+            "/view",
+            "/view/dir/wiki",
+            "/view/page/notes/rust.md",
+            "/view/search?q=rust",
+        ] {
+            let got = call(&r, "GET", uri, &[("cookie", "lucid_view=guess")], "".into());
+            assert_eq!(got.status, StatusCode::UNAUTHORIZED, "{uri}");
+            assert!(got.body.contains("lucid-dream view") && !got.body.contains("Default to"));
+        }
+        let wrong = call(&r, "POST", "/view", &[], "code=LD-NO".into());
+        assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+        let new = |who: &str| crate::pair::create(&t.0, who, crate::pair::LOGIN_LABEL, 10).unwrap();
+        // Another sign-in's code does not open it, nor does its code buy a token.
+        let other = call(&r, "POST", "/view", &[], format!("code={}", new("chatgpt")));
+        assert_eq!(other.status, StatusCode::FORBIDDEN);
+        let code = new(view::WHO);
+        let bought = call(&r, "GET", &format!("/pair/{code}"), &[], "".into());
+        assert_eq!(bought.status, StatusCode::FORBIDDEN);
+        let got = call(&r, "POST", "/view", &[], format!("code={code}"));
+        assert_eq!(got.status, StatusCode::SEE_OTHER);
+        let set = got.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set.contains("HttpOnly") && set.contains("Secure") && set.contains("SameSite=Lax"));
+        let cookie = set.split(';').next().unwrap();
+        let get = |uri: &str| call(&r, "GET", uri, &[("cookie", cookie)], "".into());
+        let page = get("/view/page/notes/rust.md");
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("Default to Rust."));
+        let policy = page.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.starts_with("default-src 'none'") && !policy.contains("script"));
+        assert!(get("/view/search?q=rust").body.contains("notes/rust.md"));
+        assert_eq!(get("/view/page/.git/config").status, StatusCode::NOT_FOUND);
+        assert_eq!(get("/view/page/%2e%2e/x").status, StatusCode::NOT_FOUND);
+        assert_eq!(get("/view/dir/.lucid").status, StatusCode::NOT_FOUND);
+        // The cookie is no token.
+        let mcp = call(
+            &r,
+            "POST",
+            "/mcp",
+            &[("cookie", cookie)],
+            rpc_body("ping", Value::Null),
+        );
+        assert_eq!(mcp.status, StatusCode::UNAUTHORIZED);
+        call(&r, "POST", "/view/out", &[("cookie", cookie)], "".into());
+        assert_eq!(get("/view").status, StatusCode::UNAUTHORIZED);
     }
 
     #[test]
@@ -888,7 +1137,7 @@ mod tests {
 
         let (_, muse) = sign_in_at(&t.0, oauth::MUSE_CALLBACK);
         let list = ask(&muse, "tools/list", json!({}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
         let refused = ask(&muse, "tools/call", add.clone());
         assert_eq!(refused["error"]["message"], "unknown tool: add_item");
         assert!(seen.lock().unwrap().is_empty());
@@ -896,7 +1145,7 @@ mod tests {
         let (_, chatgpt) = sign_in(&t.0);
         let list = ask(&chatgpt, "tools/list", json!({}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         assert!(tools
             .iter()
             .all(|t| t["_meta"]["securitySchemes"][0]["type"] == "oauth2"));
@@ -1430,7 +1679,7 @@ mod tests {
         assert_eq!(init["result"]["capabilities"]["events"], json!({}));
         assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
         let (_, tools) = rpc(&url, Some(&claude), "tools/list", Value::Null);
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 12);
 
         let (status, list) = rpc(&url, Some(&claude), "events/list", json!({}));
         assert_eq!(status, 200);

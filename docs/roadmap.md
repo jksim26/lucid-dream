@@ -48,12 +48,17 @@ Everything ticked below is built, tested and running on a Windows PC and a Mac.
   half-the-words gate, a keyword index with stemming in `.lucid/index/`,
   `reindex` and `search-eval`. Meaning search (embeddings) waits until the eval
   shows misses only it would fix ([design](superpowers/specs/2026-11-16-search-design.md))
+- [x] **23. Hand-offs** (added 2026-12-28): `handoff`, work that one agent claims and
+  marks done, with the result returned to the session that left it
+- [x] **24. A server with no home computer** (added 2026-12-28): `serve --public` and the
+  [cloud](../cloud) container, dream included; tried with Docker on one machine, not yet
+  on a rented server with a real domain
+- [x] **25. A page to browse the memory** (added 2026-12-28): read-only, at `/view`
+  ([design of 23 to 25](superpowers/specs/2026-12-28-cloud-handoff-view-design.md))
 
 Not done yet:
 
 - [ ] `service install`: start the server at login on Windows, macOS and Linux
-- [ ] A server that needs no home computer or tunnel: a container for a cloud host,
-  with the dream done by a connected agent over MCP
 
 - [ ] Walk the Grok + ChatGPT + Codex guide from scratch on Windows and Linux
 - [ ] Try `install.ps1` and `setup` on Windows from scratch

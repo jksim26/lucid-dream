@@ -1,0 +1,29 @@
+# lucid-dream with HTTPS in front of it. Settings come from .env beside this
+# file (copy .env.example); the guide is README.md.
+services:
+  lucid-dream:
+    build:
+      context: .
+      args:
+        LUCID_VERSION: ${LUCID_VERSION:-latest}
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    volumes:
+      - memory:/memory
+      - config:/config
+
+  # Gets and renews the certificate for the domain by itself.
+  https:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${LUCID_DOMAIN:?set LUCID_DOMAIN in .env} --to lucid-dream:7878
+    ports: ["80:80", "443:443"]
+    volumes:
+      - certificates:/data
+    depends_on: [lucid-dream]
+
+volumes:
+  memory:
+  config:
+  certificates:

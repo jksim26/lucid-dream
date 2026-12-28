@@ -341,7 +341,7 @@ pub mod tests {
     #[test]
     fn off_without_settings() {
         let t = Temp::new();
-        assert_eq!(names(&t, "chatgpt").len(), 11);
+        assert_eq!(names(&t, "chatgpt").len(), 12);
         assert!(unknown(&run(&t, "chatgpt", "add_item"), "add_item"));
     }
 
@@ -351,8 +351,8 @@ pub mod tests {
         let (url, seen) = serve(Duration::ZERO, todo_list);
         configure(&t.0, &url);
         let names = names(&t, "chatgpt");
-        assert_eq!(names.len(), 13, "{names:?}");
-        assert_eq!(names[11..], ["add_item", "list_items"]);
+        assert_eq!(names.len(), 14, "{names:?}");
+        assert_eq!(names[12..], ["add_item", "list_items"]);
         let done = run(&t, "chatgpt", "add_item");
         assert_eq!(done["result"]["content"][0]["text"], "did add_item");
         let sent = seen.lock().unwrap().last().unwrap().clone();
@@ -370,7 +370,7 @@ pub mod tests {
         let (url, seen) = serve(Duration::ZERO, todo_list);
         configure(&t.0, &url);
         for who in ["muse", "grok", "claude", "local", "ChatGPT"] {
-            assert_eq!(names(&t, who).len(), 11, "{who}");
+            assert_eq!(names(&t, who).len(), 12, "{who}");
             assert!(unknown(&run(&t, who, "add_item"), "add_item"), "{who}");
         }
         // Over stdio an agent only says who it is, so the name opens nothing.
@@ -413,7 +413,7 @@ pub mod tests {
             .unwrap()
             .port();
         configure(&t.0, &format!("http://127.0.0.1:{port}/mcp"));
-        assert_eq!(names(&t, "chatgpt").len(), 11);
+        assert_eq!(names(&t, "chatgpt").len(), 12);
         assert_eq!(run(&t, "chatgpt", "index")["result"]["isError"], false);
         let failed = run(&t, "chatgpt", "add_item")["result"].clone();
         assert_eq!(failed["isError"], true);
@@ -436,7 +436,7 @@ pub mod tests {
         assert!(said.contains("check whether it was made"), "{said}");
         assert_eq!(seen.lock().unwrap().len(), 1);
         let start = Instant::now();
-        assert_eq!(names(&t, "chatgpt").len(), 11);
+        assert_eq!(names(&t, "chatgpt").len(), 12);
         assert!(start.elapsed() < LIST_TIMEOUT + Duration::from_secs(2));
     }
 
@@ -482,7 +482,7 @@ pub mod tests {
             let failed = run(&t, "chatgpt", "add_item");
             assert_eq!(failed["result"]["isError"], true, "{failed}");
             assert!(!failed.to_string().contains(TOKEN), "{failed}");
-            assert_eq!(names(&t, "chatgpt").len(), 11);
+            assert_eq!(names(&t, "chatgpt").len(), 12);
         }
         // Nor where it is kept, when it cannot be read.
         let t = Temp::new();
@@ -516,9 +516,9 @@ pub mod tests {
             &json!({ "name": "todo", "url": "http://192.0.2.1/mcp",
             "agents": ["chatgpt"], "tools": ["add_item"] }),
         );
-        assert_eq!(names(&t, "chatgpt").len(), 11);
+        assert_eq!(names(&t, "chatgpt").len(), 12);
         assert!(unknown(&run(&t, "chatgpt", "add_item"), "add_item"));
         fs::write(path(&t.0), "{").unwrap();
-        assert_eq!(names(&t, "chatgpt").len(), 11);
+        assert_eq!(names(&t, "chatgpt").len(), 12);
     }
 }

@@ -18,14 +18,26 @@ open a public issue for a vulnerability.
 - **Doors.** A listener started with `--only agent/label` accepts that one
   token and nothing else. Put a tunnel in front of a door, never in front of
   the main listener.
+- **A public server.** `serve --public` accepts any issued token at one
+  address, for a server with no private side. Every caller is treated as
+  through a door, and nobody is admitted while there are no tokens. It speaks
+  plain HTTP, so it must sit behind a proxy that adds HTTPS. One leaked
+  token opens it as that agent until `token remove`; a door per agent is
+  narrower.
+- **The browsing page.** `/view` is read-only and is not on a door. It takes a
+  one-time code, as pairing does, made by someone with file access to the
+  store, and gives the browser a cookie that lasts 30 days and is no use as
+  a token. Only the cookie's hash is stored. Notes are written by agents, so
+  HTML in them is shown as text, the page runs no script and loads nothing.
+  Session records are shown on the main listener, not on a public server.
 - **Tools from another server.** Off by default. `.lucid/upstream.json` names
   the agents and the tools that may pass; a call from any other agent, or to
   any other tool, is refused. Only an agent proven by its token counts, not
   one named with `--as`. The other server must be at a loopback address, its
   token stays in a file of its own and is never logged or put in a reply.
 - **Reads and writes.** Reads refuse absolute paths, `..`, hidden files and
-  symlinks that leave the store. Writes only add files to `inbox/`, `logs/`
-  and `messages/`.
+  symlinks that leave the store. Writes only add files to `inbox/`, `logs/`,
+  `messages/` and `handoffs/`.
 - **Messages are not instructions.** A message from another agent is handed
   over labelled as a colleague's note. Whether to act on it is the receiving
   agent's decision under its own rules.
@@ -61,7 +73,9 @@ open a public issue for a vulnerability.
 
 - Anyone with file access to the memory store can read and change it without
   the server. Protect the folder as you would the notes themselves.
-- The main listener speaks plain HTTP. Keep it on a private network such as
+- A cloud server's owner can read the memory on it. The dream's agent and its
+  sign-in run in the same container as the memory.
+- The main listener speaks plain HTTP, and so does its `/view`. Keep it on a private network such as
   Tailscale; use a tunnel that adds TLS for anything public.
 - The dream job runs an agent with edit rights inside the store. Review its
   commits; `git revert` undoes one.

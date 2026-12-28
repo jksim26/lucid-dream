@@ -12,6 +12,7 @@ DIR="${LUCID_INSTALL_DIR:-$HOME/.local/bin}"
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) ASSET="lucid-dream-macos-arm64" ;;
   Linux-x86_64) ASSET="lucid-dream-linux-x64" ;;
+  Linux-aarch64) ASSET="lucid-dream-linux-arm64" ;;
   *)
     echo "No prebuilt binary for $(uname -s) $(uname -m)." >&2
     echo "Build it instead: cargo install --git https://github.com/$REPO" >&2
