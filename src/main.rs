@@ -25,6 +25,7 @@ mod trust;
 mod upgrade;
 mod upstream;
 mod util;
+mod view;
 mod watchdog;
 mod webhook;
 
@@ -60,6 +61,9 @@ On the machine that holds the memory:
   lucid-dream pair chatgpt|muse --oauth --root <dir>
                                                 print a one-time code for the sign-in page
                                                 of a direct ChatGPT or Muse connection
+  lucid-dream view --root <dir> [--end]         print a one-time code to read the memory in a
+                                                browser, at /view on the server's address;
+                                                --end signs every browser out
   lucid-dream oauth status|revoke --root <dir>  show or end ChatGPT's and Muse's OAuth sign-ins
   lucid-dream brief grok|chatgpt --root <dir> [--host NAME]
                                                 print a block to paste into that agent: its
@@ -90,6 +94,10 @@ On the machine that holds the memory:
                                                 token.
                                                 On a lone --only door of another agent it
                                                 shares that door's address
+  lucid-dream serve --root <dir> --bind ADDR --public
+                                                a server on the internet with no home PC: one
+                                                address for every agent, HTTPS in front of it.
+                                                Each token gets what it would through a door
   lucid-dream serve --root <dir> --stdio [--as <agent>]
   lucid-dream dream --root <dir> [--dry-run] [--backup-to <folder>]
                                                 consolidate the inbox and commit
@@ -211,6 +219,7 @@ fn main() -> ExitCode {
         "quickstart" => cmd_quickstart(raw),
         "token" => cmd_token(raw),
         "pair" => cmd_pair(raw),
+        "view" => cmd_view(raw),
         "oauth" => cmd_oauth(raw),
         "brief" => cmd_brief(raw),
         "serve" => cmd_serve(raw),
@@ -479,6 +488,25 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Make a one-time code that signs a browser in to the page at /view.
+fn cmd_view(raw: Vec<String>) -> Result<(), String> {
+    let args = Args::parse(raw, &["--root"], &["--end"])?;
+    let store = args.store()?;
+    if args.switches.contains("--end") {
+        view::sign_out(store.root(), None).map_err(|e| e.to_string())?;
+        println!("every browser is signed out of /view");
+        return Ok(());
+    }
+    const MINUTES: i64 = 10;
+    let code = pair::create(store.root(), view::WHO, pair::LOGIN_LABEL, MINUTES)?;
+    eprintln!(
+        "Open /view on this server's address (http://{DEFAULT_BIND}/view on this machine, unless \
+         you changed it) and type this code. It works once, for {MINUTES} minutes:"
+    );
+    println!("{code}");
+    Ok(())
+}
+
 fn cmd_oauth(raw: Vec<String>) -> Result<(), String> {
     let args = Args::parse(raw, &["--root"], &[])?;
     let store = args.store()?;
@@ -547,7 +575,7 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             "--chatgpt-oauth",
             "--cloud-wake",
         ],
-        &["--stdio", "--auto-upgrade"],
+        &["--stdio", "--auto-upgrade", "--public"],
     )?;
     let store = args.store()?;
     // `--cloud-wake claude`: wake Claude cloud sessions that checked in with
@@ -578,6 +606,11 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
             Some((agent, label)) => (agent.to_string(), label.to_string()),
             None => (only, tokens::DEFAULT_LABEL.to_string()),
         });
+    // `--public`: a server on the internet, with one address for everyone.
+    let public = args.switches.contains("--public");
+    if public && (only.is_some() || args.option("--doors").is_some()) {
+        return Err("--public is one address for every agent; leave out --only and --doors".into());
+    }
     let tokens = tokens::path(store.root());
     let root = store.root().to_path_buf();
     // `--chatgpt-oauth <public /oauth/mcp address>`: ChatGPT may sign in on
@@ -592,6 +625,7 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
     let oauth_for = |addr: &SocketAddr, only: &Option<(String, String)>| {
         let door = only.as_ref().is_some_and(|(a, _)| a == "chatgpt");
         match &oauth_at {
+            Some(at) if public => oauth::Config::new(at).ok(),
             Some(at) if door && addr.ip().is_loopback() => oauth::Config::new(at).ok(),
             _ => None,
         }
@@ -602,8 +636,10 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
         http::App {
             store,
             tokens: tokens.clone(),
-            loopback: addr.ip().is_loopback(),
+            // A proxy on this machine makes the whole internet look local.
+            loopback: addr.ip().is_loopback() && !public,
             only,
+            public,
             oauth: main_oauth,
         },
     )];
@@ -620,6 +656,7 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
                 tokens: tokens.clone(),
                 loopback: true,
                 only,
+                public: false,
                 oauth,
             },
         ));
@@ -634,7 +671,7 @@ fn cmd_serve(raw: Vec<String>) -> Result<(), String> {
     }
     if oauth_at.is_some() && listeners.iter().all(|(_, app)| app.oauth.is_none()) {
         return Err(
-            "--chatgpt-oauth needs a loopback door: --doors chatgpt=PORT, \
+            "--chatgpt-oauth needs --public, or a loopback door: --doors chatgpt=PORT, \
                     or a lone --only <agent>/<label> on a loopback address"
                 .into(),
         );

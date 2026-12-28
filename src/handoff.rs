@@ -244,8 +244,8 @@ impl Handoff {
             }
     }
 
-    /// One line: what it is, whose it is, where it stands.
-    pub fn line(&self, now: i64) -> String {
+    /// Whose it is and where it stands.
+    pub fn standing(&self, now: i64) -> String {
         let to = self.to.as_deref().unwrap_or("any agent");
         let state = match &self.state {
             State::Open(_) => "waiting".to_string(),
@@ -255,10 +255,12 @@ impl Handoff {
             State::Claimed(c) => format!("claimed by {}", c.holder()),
             State::Done { by, at } => format!("done by {by} at {at}"),
         };
-        format!(
-            "{}: {} (from {} to {to}, {}): {state}",
-            self.id, self.title, self.from, self.at
-        )
+        format!("from {} to {to}, {}: {state}", self.from, self.at)
+    }
+
+    /// One line: which it is, then its standing.
+    fn line(&self, now: i64) -> String {
+        format!("{}: {} ({})", self.id, self.title, self.standing(now))
     }
 }
 

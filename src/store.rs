@@ -303,7 +303,7 @@ beside the record, is available";
 /// True for a session's full record. The name is judged on the real file,
 /// after links and letter case are resolved, and anywhere in the name, so
 /// no other spelling of the path gets around it.
-fn is_record(real: &Path) -> bool {
+pub fn is_record(real: &Path) -> bool {
     real.file_name()
         .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(".record.md"))
 }

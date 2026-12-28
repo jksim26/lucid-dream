@@ -269,7 +269,7 @@ fn cap(list: &mut Value, max: usize, by: &str) {
     }
 }
 
-fn random(prefix: &str) -> String {
+pub fn random(prefix: &str) -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("a random source");
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -607,7 +607,7 @@ pub fn grant_code(root: &Path, request: &Request) -> Result<String, String> {
     Ok(code)
 }
 
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

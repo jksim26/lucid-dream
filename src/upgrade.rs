@@ -21,6 +21,7 @@ pub fn asset() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("lucid-dream-macos-arm64"),
         ("linux", "x86_64") => Some("lucid-dream-linux-x64"),
+        ("linux", "aarch64") => Some("lucid-dream-linux-arm64"),
         ("windows", "x86_64") => Some("lucid-dream-windows-x64.exe"),
         _ => None,
     }

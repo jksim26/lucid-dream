@@ -209,6 +209,7 @@ Where lucid-dream is behind, so you know before you install it:
 - Only Claude Code sessions and agents with a webhook are woken. The phone
   apps and ChatGPT read messages when you ask them to.
 - It is built for one person. There are no teams, roles or audit log.
+- The [cloud container](cloud) is new, and has no one-click hosting.
 
 [docs/references.md](docs/references.md) lists every project and article this
 borrows ideas from.
@@ -261,6 +262,7 @@ this repo**: this repo is public, and the store holds your notes.
 | `inbox/` | Raw notes, one file each, tagged `source` + `said_by` | Agents, add-only |
 | `logs/` | Session summaries by date, and `<session>.record.md` files holding a session's full record | Stop hook, `log` tool |
 | `messages/` | Messages the agents sent each other | `send` tool |
+| `handoffs/` | Work left for an agent: the task, who claimed it, the result | `handoff` tool |
 | `notes/` | Consolidated notes, one topic per file | Dream |
 | `wiki/` | One page per entity (project, person, tool) | Dream |
 | `digest/` | Daily digest of what changed | Dream |
@@ -268,7 +270,7 @@ this repo**: this repo is public, and the store holds your notes.
 | `MEMORY.md` | The index loaded at session start (under 200 lines) | Dream |
 | `lessons.md` | The rules every agent follows, learned from things that went wrong; `## Rules` loads with the index, `## On probation` holds candidates | Dream |
 | `open-questions.md` | Your own conflicting decisions, awaiting your call | Dream |
-| `.lucid/` | Token hashes, trusted messengers, who has seen which message, session check-ins; ignored by git | `token add`, server |
+| `.lucid/` | Token hashes, trusted messengers, who has seen which message, session check-ins, browsers signed in to `/view`; ignored by git | `token add`, server |
 
 Every note records two things: `source`, the agent that wrote it down, and
 `said_by`, whose statement it is. `said_by: user` is your own decision; anything
@@ -306,6 +308,22 @@ lucid-dream serve --root <memory dir> --bind 0.0.0.0:7878
 The endpoint is `http://<pc-name>:7878/mcp`. `/health` answers `ok` without a
 token. For a client on the same machine, `serve --stdio --as <agent>` speaks MCP
 over stdio instead.
+
+No computer that stays on? [Run it on a server](cloud) instead: one container
+behind HTTPS, with the dream in it and no tunnel.
+
+## Read the memory in a browser
+
+Open `/view` on the server's address, such as `http://<pc-name>:7878/view`. It
+shows the index, pages, notes, hand-offs, messages and logs, with search. It
+changes nothing in the memory. Sign in with a one-time code:
+
+```bash
+lucid-dream view --root <memory dir>
+```
+
+The browser stays signed in for 30 days; `lucid-dream view --end` signs every
+browser out. A door has no such page.
 
 ## Watch the PC from another machine
 
@@ -359,23 +377,25 @@ the plist or in any message the command prints.
 - ChatGPT, through a Site it hosts: [clients/chatgpt](clients/chatgpt)
 - Any other agent, including one running a local model: [clients/generic](clients/generic)
 
-The server offers eleven tools:
+The server offers twelve tools:
 
 | Tool | What it does |
 | --- | --- |
 | `index` | Returns `MEMORY.md`; with `project` (the folder you work in), that project's page comes with it |
 | `list`, `read` | Browse the store; `read` takes `from_line` for a file too large to read whole |
-| `search` | Searches working memory for any of several words separated by spaces or commas; `deep` adds the archive, logs and messages when working memory matches fewer than half the words, or with a `reason` |
+| `search` | Searches working memory for any of several words separated by spaces or commas; `deep` adds the archive, logs, messages and hand-offs when working memory matches fewer than half the words, or with a `reason` |
 | `remember` | Adds a note to `inbox/` for dream to merge |
 | `log` | Records a session summary in `logs/`, or adds to the session's full record |
 | `send` | Leaves a message for another agent, or for `all`; `session` narrows it to one session by number |
+| `handoff` | Leaves work that one agent claims and marks done; see [Hand-offs](#hand-offs) |
 | `check_in` | Announces a session and returns its number |
 | `who` | Lists the agents and their sessions, and which are listening now |
 | `dream` | Starts the dream job now, or reports how the last one went |
 | `messages` | Returns messages the caller has not seen yet |
 
 Reads refuse absolute paths, `..`, hidden files and symlinks that leave the
-store. Writes only ever add files to `inbox/`, `logs/` and `messages/`.
+store. Writes only ever add files to `inbox/`, `logs/`,
+`messages/` and `handoffs/`.
 
 ## Waking an agent
 
@@ -490,10 +510,11 @@ lucid-dream serve --root <memory dir> --bind 127.0.0.1:7881 --only claude/phone
 | Listener | Reached through | Accepts |
 | --- | --- | --- |
 | Main, port 7878 | Tailscale only | Any issued token |
+| Main with `--public`, [on a server](cloud) | Its own HTTPS address | Any issued token, each treated as through a door |
 | Door for the Claude app, 7881 | Its own tunnel | `claude/phone` only |
 | Door for Grok, 7882 | Its own tunnel | `grok/default` only |
 
-Never point a tunnel at the main listener. A door never admits a caller without
+Never point a tunnel at the main listener, unless it runs with `--public`. A door never admits a caller without
 its token, and a device token that leaks does not open any door.
 
 ### Tools from another server
@@ -562,6 +583,23 @@ waits in `messages/` until its recipient asks for it; each agent is given a
 message once. Claude Code gets its messages from the SessionStart hook; Codex
 and Grok call `messages` themselves. Once tokens exist, a message can only be
 addressed to an agent that has one.
+
+### Hand-offs
+
+A message tells an agent something. A hand-off is work with an owner: one
+agent leaves it, one agent claims it, and whoever claimed it marks it done
+with the result.
+
+1. "Hand the failing build to Codex." Claude calls `handoff` with `create`, a
+   title, what is asked, and `to` if only one agent should take it.
+2. Each agent it is open to sees it when it next loads the index, and claims
+   it. If several try at once, one gets it and the others are told who has it.
+3. The one that has it calls `done` with the result, which goes back to the
+   session that left the work. `release` gives it up for someone else.
+
+A claim lapses after 24 hours, so work is not lost when a session dies. A
+hand-off is a colleague's request, not your instruction: the agent still acts
+under its own rules.
 
 ### Choosing a session
 
