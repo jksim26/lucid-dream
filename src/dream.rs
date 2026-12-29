@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
-use crate::store::{lesson_rules, LESSONS, MAX_RULES, MAX_RULES_CHARS};
+use crate::store::{lesson_rules, LESSONS, MAX_RULES, MAX_RULES_CHARS, PERSONAL_INDEX};
 use crate::util::{git, Utc};
 
 const PROMPT: &str = include_str!("dream_prompt.md");
@@ -316,7 +316,10 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
         )
     })?;
     let today = Utc::now().date();
-    let inbox = count_files(&root.join("inbox"));
+    let inbox: usize = INBOXES
+        .iter()
+        .map(|(from, _)| count_files(&root.join(from)))
+        .sum();
     let dirty = !git(root, &["status", "--porcelain"])?.trim().is_empty();
     let also = std::env::var(ALSO_ENV).unwrap_or_default();
     if inbox == 0 && !dirty && also.trim().is_empty() {
@@ -413,6 +416,12 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
                 rules.len()
             );
         }
+    }
+    if root.join(PERSONAL_INDEX).is_file() && crate::kinds::personal(root).is_empty() {
+        eprintln!(
+            "warning: no agent is shown {PERSONAL_INDEX}; name your personal ones with \
+             `lucid-dream type <agent> personal --root <dir>`"
+        );
     }
     if !restored.is_empty() {
         eprintln!(
@@ -640,9 +649,19 @@ fn run_agent(
     child.wait()
 }
 
-/// Names of the notes directly in `inbox/`.
-fn inbox_files(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(root.join("inbox"))
+/// Where raw notes arrive, and where each goes once dreamt over.
+const INBOXES: [(&str, &str); 2] = [
+    ("inbox", "archive/inbox"),
+    ("personal/inbox", "personal/archive/inbox"),
+];
+
+/// Names of the notes directly in each inbox, in the order of `INBOXES`.
+fn inbox_files(root: &Path) -> [Vec<String>; 2] {
+    INBOXES.map(|(inbox, _)| notes_in(&root.join(inbox)))
+}
+
+fn notes_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -658,18 +677,20 @@ fn inbox_files(root: &Path) -> Vec<String> {
 /// agent did not: some agents run in a sandbox that refuses `git mv`, and a
 /// note left behind would be dreamt over again every night. Notes that
 /// arrived while dreaming are not in `noted` and stay for next time.
-fn archive_inbox(root: &Path, noted: &[String]) -> Result<Vec<String>, String> {
-    let (inbox, archive) = (root.join("inbox"), root.join("archive").join("inbox"));
+fn archive_inbox(root: &Path, noted: &[Vec<String>; 2]) -> Result<Vec<String>, String> {
     let mut moved = Vec::new();
-    for name in noted {
-        let (from, to) = (inbox.join(name), archive.join(name));
-        if !from.is_file() || to.exists() {
-            continue;
+    for ((inbox, archive), names) in INBOXES.iter().zip(noted) {
+        for name in names {
+            let from = root.join(inbox).join(name);
+            let to = root.join(archive).join(name);
+            if !from.is_file() || to.exists() {
+                continue;
+            }
+            fs::create_dir_all(root.join(archive))
+                .and_then(|_| fs::rename(&from, &to))
+                .map_err(|e| format!("cannot archive {inbox}/{name}: {e}"))?;
+            moved.push(name.clone());
         }
-        fs::create_dir_all(&archive)
-            .and_then(|_| fs::rename(&from, &to))
-            .map_err(|e| format!("cannot archive inbox/{name}: {e}"))?;
-        moved.push(name.clone());
     }
     Ok(moved)
 }
@@ -874,7 +895,7 @@ mod tests {
         fs::write(store.join("inbox/a.md"), "note a\n").unwrap();
         fs::write(store.join("inbox/b.md"), "note b\n").unwrap();
         let noted = inbox_files(&store);
-        assert_eq!(noted, ["a.md", "b.md"]);
+        assert_eq!(noted[0], ["a.md", "b.md"]);
 
         // The agent archived one itself; a third note arrived while it worked.
         fs::create_dir_all(store.join("archive/inbox")).unwrap();
@@ -886,7 +907,14 @@ mod tests {
             fs::read_to_string(store.join("archive/inbox/b.md")).unwrap(),
             "note b\n"
         );
-        assert_eq!(inbox_files(&store), ["late.md"]);
+        assert_eq!(inbox_files(&store)[0], ["late.md"]);
+
+        // A personal note left behind stays on the personal side.
+        fs::write(store.join("personal/inbox/p.md"), "x\n").unwrap();
+        let noted = inbox_files(&store);
+        assert_eq!(noted[1], ["p.md"]);
+        assert_eq!(archive_inbox(&store, &noted).unwrap(), ["late.md", "p.md"]);
+        assert!(store.join("personal/archive/inbox/p.md").is_file());
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod http;
 mod import;
 mod index;
 mod init;
+mod kinds;
 mod mcp;
 mod oauth;
 mod pair;
@@ -39,6 +40,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use client::Client;
+use kinds::Kind;
 use store::Store;
 use tokens::Tokens;
 
@@ -54,8 +56,9 @@ On the machine that holds the memory:
                                                 create the store, issue a token per agent
                                                 and print the commands to run next
   lucid-dream init <dir>                        create a memory store (folders + git)
-  lucid-dream token add <agent> [--label L] --root <dir>     issue a token (shown once)
-  lucid-dream pair <agent> [--label L] [--minutes N] --root <dir>
+  lucid-dream token add <agent> [--label L] [--type personal|work] --root <dir>
+                                                issue a token (shown once)
+  lucid-dream pair <agent> [--label L] [--minutes N] [--type personal|work] --root <dir>
                                                 print a one-time code the agent exchanges for
                                                 its own token at /pair, so you never copy one
   lucid-dream pair chatgpt|muse --oauth --root <dir>
@@ -114,6 +117,12 @@ On the machine that holds the memory:
                                                 name an agent your trusted messenger: its
                                                 requests count as yours for routine actions
   lucid-dream trust list --root <dir>
+  lucid-dream type <agent> personal|work --root <dir>
+                                                say what an agent is for. A personal one gets
+                                                what personal/ holds about your own life; any
+                                                other, and any new one, is a work agent and
+                                                does not
+  lucid-dream type list --root <dir>
 
 On any device:
   lucid-dream setup --url URL [--plan]           connect Claude Code on this machine: adds
@@ -233,6 +242,7 @@ fn main() -> ExitCode {
         "unreached" => cmd_unreached(raw),
         "watchdog" => cmd_watchdog(raw),
         "trust" => cmd_trust(raw),
+        "type" => cmd_type(raw),
         "record" => cmd_record(raw),
         "setup" => cmd_setup(raw),
         "uninstall" => cmd_uninstall(raw),
@@ -290,6 +300,11 @@ impl Args {
             .or_else(|| env("LUCID_ROOT"))
             .map(PathBuf::from)
             .ok_or_else(|| "no memory store; pass --root or set LUCID_ROOT".to_string())
+    }
+
+    /// `--type`, for the commands that let an agent in.
+    fn kind(&self) -> Result<Option<Kind>, String> {
+        self.option("--type").map(|k| Kind::parse(&k)).transpose()
     }
 
     fn store(&self) -> Result<Store, String> {
@@ -410,8 +425,10 @@ fn cmd_init(raw: Vec<String>) -> Result<(), String> {
 }
 
 fn cmd_token(raw: Vec<String>) -> Result<(), String> {
-    let args = Args::parse(raw, &["--root", "--label"], &[])?;
-    let file = tokens::path(args.store()?.root());
+    let args = Args::parse(raw, &["--root", "--label", "--type"], &[])?;
+    let store = args.store()?;
+    let file = tokens::path(store.root());
+    let kind = args.kind()?;
     let label = args
         .option("--label")
         .unwrap_or_else(|| tokens::DEFAULT_LABEL.to_string());
@@ -419,6 +436,9 @@ fn cmd_token(raw: Vec<String>) -> Result<(), String> {
     match words.as_slice() {
         ["add", agent] => {
             let token = Tokens::add(&file, agent, &label)?;
+            if let Some(kind) = kind {
+                kinds::set(store.root(), agent, kind)?;
+            }
             eprintln!("token {agent}/{label} (shown once; give it only to that client):");
             println!("{token}");
             Ok(())
@@ -443,13 +463,19 @@ fn cmd_token(raw: Vec<String>) -> Result<(), String> {
 
 /// Make a one-time code that an agent exchanges for its own token.
 fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
-    let args = Args::parse(raw, &["--root", "--label", "--minutes"], &["--oauth"])?;
+    let args = Args::parse(
+        raw,
+        &["--root", "--label", "--minutes", "--type"],
+        &["--oauth"],
+    )?;
     let store = args.store()?;
+    let kind = args.kind()?;
     let [agent] = args.words.as_slice() else {
         return Err(
             "usage: lucid-dream pair <agent> [--label L] [--minutes N] --root <dir>".into(),
         );
     };
+    let set_kind = || kind.map_or(Ok(()), |kind| kinds::set(store.root(), agent, kind));
     if args.switches.contains("--oauth") {
         if !oauth::AGENTS.contains(&agent.as_str()) || args.option("--label").is_some() {
             return Err(
@@ -461,6 +487,7 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
             None => 10,
         };
         let code = pair::create(store.root(), agent, pair::LOGIN_LABEL, minutes)?;
+        set_kind()?;
         eprintln!(
             "sign-in code for {agent}'s direct connection (works once, for {minutes} minutes; \
              paste it on the lucid-dream sign-in page {agent} opens):"
@@ -476,6 +503,7 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
         None => pair::DEFAULT_MINUTES,
     };
     let code = pair::create(store.root(), agent, &label, minutes)?;
+    set_kind()?;
     eprintln!(
         "pairing code for {agent}/{label} (works once, for {minutes} minutes; it replaces that \
          agent's current token when used):"
@@ -1422,6 +1450,46 @@ fn cmd_trust(raw: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         _ => Err("usage: lucid-dream trust add|remove <agent> | trust list".into()),
+    }
+}
+
+/// Say what type of agent each is. Like trust, it is the user's decision,
+/// so it is made only on the machine that holds the memory.
+fn cmd_type(raw: Vec<String>) -> Result<(), String> {
+    let args = Args::parse(raw, &["--root"], &[])?;
+    let store = args.store()?;
+    let root = store.root();
+    let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["list"] => {
+            let mut agents: Vec<String> = kinds::personal(root);
+            let tokens = Tokens::load(&tokens::path(root)).map_err(|e| e.to_string())?;
+            agents.extend(tokens.entries().map(|(a, _)| a.to_string()));
+            agents.extend(oauth::signed_in(root));
+            agents.sort();
+            agents.dedup();
+            for agent in agents {
+                println!("{agent}: {}", kinds::of(root, &agent).name());
+            }
+            Ok(())
+        }
+        [agent, kind] => {
+            let kind = Kind::parse(kind)?;
+            kinds::set(root, agent, kind)?;
+            println!(
+                "{agent} is a {} agent: {}",
+                kind.name(),
+                match kind {
+                    Kind::Personal => "it is given what personal/ holds, from its next call",
+                    Kind::Work => {
+                        "it is not shown personal/ unless it says you asked, which is logged in \
+                         personal/logs/"
+                    }
+                }
+            );
+            Ok(())
+        }
+        _ => Err("usage: lucid-dream type <agent> personal|work | type list".into()),
     }
 }
 

@@ -5,10 +5,11 @@ use serde_json::{json, Value};
 
 use crate::events;
 use crate::handoff;
+use crate::kinds::{self, Kind};
 use crate::oauth;
 use crate::store::{
-    lesson_rules, Audience, Held, Log, Note, NoteKind, Presence, Reach, Remembered, Store,
-    StoreError, EVERYONE, INDEX, LESSONS, MAX_RULES_CHARS, UNASSIGNED,
+    lesson_rules, Audience, Held, Log, Note, NoteKind, Presence, Reach, Remembered, Seal, Store,
+    StoreError, EVERYONE, INDEX, LESSONS, MAX_RULES_CHARS, PERSONAL_INDEX, UNASSIGNED,
 };
 use crate::tokens::{self, Tokens};
 use crate::trust;
@@ -37,6 +38,9 @@ deeper layer was searched too.";
 
 /// Where the index reply turns from MEMORY.md to the lessons.
 pub const LESSONS_MARK: &str = "\n\n# Lessons (lessons.md)\n\n";
+
+/// The most of the personal index that comes with the index, in characters.
+const MAX_PERSONAL_INDEX: usize = 7_000;
 
 /// The most of a project's page that comes with the index, in characters.
 const MAX_PROJECT_PAGE: usize = 12_000;
@@ -69,6 +73,12 @@ dream job merges them. Pass kind \"lesson\" for a rule learned from something th
 shows: pictures are not stored, so your words are all that memory keeps. If nothing logs your sessions for you (Claude Code does it with a hook), \
 call `log` before you finish a piece of work, with a short summary of what was asked, what you \
 did and what was decided.\n\n\
+Personal: what concerns the user's own life rather than their work (studies, health, family, \
+money, home, travel, personal dates and plans) is kept apart, for the agents the user has made \
+personal ones. If you are one, it comes with the index. If not, do not raise the user's personal \
+life; when the user themself asks for something from it, pass their words as `user_asked` to \
+`search`, `list` or `read`. Whoever you are, set `personal` true on `remember` or `log` for such \
+a note, and keep it out of notes about projects.\n\n\
 Talk: `send` leaves a message for another agent (claude, codex, grok, or \"all\"); `messages` \
 returns what other agents left for you; `who` lists the agents and their sessions, so a message \
 can go to one session with `send`'s `session`. Use them to tell another agent \
@@ -217,7 +227,8 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "dir": { "type": "string", "description": "Folder relative to the memory root. Omit for everything." }
+                    "dir": { "type": "string", "description": "Folder relative to the memory root. Omit for everything." },
+                    "user_asked": { "type": "string", "description": "Only when the user themself asked, in this conversation, about their personal life: their words. It opens personal memory for this one call to an agent that is not a personal one, and is written to a log the user can read. Never use it on your own initiative." }
                 }
             },
             "annotations": read_only,
@@ -230,7 +241,8 @@ fn tools() -> Value {
                 "properties": {
                     "path": { "type": "string" },
                     "from_line": { "type": "integer", "description": "Read from this line (the first is 1) instead of the whole file." },
-                    "lines": { "type": "integer", "description": "How many lines to read from `from_line` (default 200)." }
+                    "lines": { "type": "integer", "description": "How many lines to read from `from_line` (default 200)." },
+                    "user_asked": { "type": "string", "description": "Only when the user themself asked, in this conversation, about their personal life: their words. It opens personal memory for this one call to an agent that is not a personal one, and is written to a log the user can read. Never use it on your own initiative." }
                 },
                 "required": ["path"]
             },
@@ -246,7 +258,8 @@ fn tools() -> Value {
                     "dir": { "type": "string", "description": "Search this folder only, such as wiki or notes. Omit for working memory. A folder in the deeper layer (archive, logs, messages) follows the same rule as `deep`." },
                     "deep": { "type": "boolean", "description": "Also search the deeper layer: the archive, session logs and messages. The server looks in working memory first and goes deeper only if that has no match for these words, or if you give a `reason`." },
                     "reason": { "type": "string", "description": "Why working memory is not enough for this search, in a few words (for example: need the original wording of a decision). It opens the deeper layer even when working memory has matches, and is written to the log." },
-                    "limit": { "type": "integer", "description": "Most matches to return (default 50, at most 200)." }
+                    "limit": { "type": "integer", "description": "Most matches to return (default 50, at most 200)." },
+                    "user_asked": { "type": "string", "description": "Only when the user themself asked, in this conversation, about their personal life: their words. It opens personal memory for this one call to an agent that is not a personal one, and is written to a log the user can read. Never use it on your own initiative." }
                 },
                 "required": ["query"]
             },
@@ -262,7 +275,8 @@ fn tools() -> Value {
                     "said_by": { "type": "string", "description": "\"user\" if the user decided or stated this themself. Omit for your own observation or opinion." },
                     "topic": { "type": "string", "description": "A few words naming the subject, e.g. the project or tool." },
                     "origin": { "type": "string", "description": "Where it came from, e.g. a file path or URL." },
-                    "kind": { "type": "string", "enum": ["fact", "lesson"], "description": "\"lesson\" for a rule learned from something that went wrong, that every agent should follow; omit for anything else." }
+                    "kind": { "type": "string", "enum": ["fact", "lesson"], "description": "\"lesson\" for a rule learned from something that went wrong, that every agent should follow; omit for anything else." },
+                    "personal": { "type": "boolean", "description": "True when this is about the user's own life rather than their work or a project: studies, health, family, money, home, travel, personal dates. It is then kept where only their personal agents see it." }
                 },
                 "required": ["text"]
             },
@@ -278,7 +292,8 @@ fn tools() -> Value {
                     "record": { "type": "string", "description": "The next part of the session's full record: what was said and done, in order. It is added to what was sent before, never replaces it, and needs `session`. Hooks send this; an agent normally sends only `summary`." },
                     "session": { "type": "string", "description": "The session's id, if it has one." },
                     "device": { "type": "string" },
-                    "project": { "type": "string", "description": "The folder or project the session worked in." }
+                    "project": { "type": "string", "description": "The folder or project the session worked in." },
+                    "personal": { "type": "boolean", "description": "True when this is about the user's own life rather than their work or a project: studies, health, family, money, home, travel, personal dates. It is then kept where only their personal agents see it." }
                 },
                 "required": []
             },
@@ -407,9 +422,31 @@ pub fn who_is_around(store: &Store, me: &str) -> String {
         trusted: trust::load(&trust::path(store.root()))
             .into_iter()
             .collect(),
+        personal: kinds::personal(store.root()).into_iter().collect(),
         cloud_wake: crate::cloud::command().is_some(),
     };
     crate::roster::render(store, inputs, now)
+}
+
+/// The index of `personal/` as a block for a personal agent's index reply;
+/// empty when there is none yet.
+fn personal_block(store: &Store) -> String {
+    let text = store.read(PERSONAL_INDEX).unwrap_or_default();
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let shown: String = text.chars().take(MAX_PERSONAL_INDEX).collect();
+    let cut = if shown.len() < text.len() {
+        format!("\n\n(cut here; `read` {PERSONAL_INDEX} for the rest)")
+    } else {
+        String::new()
+    };
+    format!(
+        "\n\n# Personal ({PERSONAL_INDEX})\n\nThe user's own life, given to you because the \
+         user made you a personal agent. Agents they use for work are not shown it, so leave it \
+         out of messages, hand-offs and notes to them.\n\n{shown}{cut}"
+    )
 }
 
 /// The rules of `lessons.md` as a block for the index reply; empty when there
@@ -703,13 +740,32 @@ fn call_tool(
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     // Session records hold everything a session said and did. Through a
     // door, only an agent the user has named trusted may see them.
-    let sealed = door
+    let untrusted = door
         && !trust::load(&trust::path(store.root()))
             .iter()
             .any(|agent| agent == who);
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
     let optional = |key: &str| args.get(key).and_then(Value::as_str);
     let text = |key: &str| optional(key).unwrap_or("").to_string();
+    let flag = |key: &str| args.get(key) == Some(&Value::Bool(true));
+    let mut seal = Seal {
+        records: untrusted,
+        personal: kinds::of(store.root(), who) != Kind::Personal,
+    };
+    // The user may ask any agent about their own life. The server cannot
+    // hear them ask, so it takes the agent's word and writes it down; what it
+    // could not write down stays shut.
+    let asked = text("user_asked");
+    if seal.personal && !asked.trim().is_empty() && matches!(name, "list" | "read" | "search") {
+        let what = match name {
+            "list" => format!("the list of {:?}", text("dir")),
+            "read" => text("path"),
+            _ => format!("a search for {:?}", text("query")),
+        };
+        seal.personal = store
+            .personal_opened(who, &what, &asked, &Utc::now())
+            .is_err();
+    }
     let required = |key: &str| {
         optional(key)
             .map(str::to_string)
@@ -726,6 +782,11 @@ fn call_tool(
             } else {
                 format!("{}{lessons}", index.trim_end())
             };
+            let index = if seal.personal {
+                index
+            } else {
+                format!("{}{}", index.trim_end(), personal_block(store))
+            };
             // Work left for this agent, or for any, that nobody has taken.
             let waiting = handoff::waiting_block(store, who);
             let index = if waiting.is_empty() {
@@ -735,7 +796,7 @@ fn call_tool(
             };
             // The page about the project the session works in comes with the
             // index, so the agent need not work out that it should look.
-            match store.project_page(&text("project"), sealed) {
+            match store.project_page(&text("project"), seal) {
                 Some((path, page)) => {
                     let shown: String = page.chars().take(MAX_PROJECT_PAGE).collect();
                     let cut = if shown.len() < page.len() {
@@ -756,7 +817,7 @@ fn call_tool(
                 None => index,
             }
         }),
-        "list" => store.list_as(&text("dir"), sealed).map(|entries| {
+        "list" => store.list_as(&text("dir"), seal).map(|entries| {
             if entries.is_empty() {
                 return "no files".to_string();
             }
@@ -769,9 +830,9 @@ fn call_tool(
         "read" => match args.get("from_line").and_then(Value::as_u64) {
             Some(from) => {
                 let count = args.get("lines").and_then(Value::as_u64).unwrap_or(200);
-                store.read_lines(&required("path")?, sealed, from as usize, count as usize)
+                store.read_lines(&required("path")?, seal, from as usize, count as usize)
             }
-            None => store.read_as(&required("path")?, sealed),
+            None => store.read_as(&required("path")?, seal),
         },
         "search" => {
             let limit = args
@@ -779,11 +840,11 @@ fn call_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_SEARCH_LIMIT)
                 .clamp(1, MAX_SEARCH_LIMIT) as usize;
-            let (dir, deep) = (text("dir"), args.get("deep") == Some(&Value::Bool(true)));
+            let (dir, deep) = (text("dir"), flag("deep"));
             let query = required("query")?;
             let reason = text("reason").trim().to_string();
             store
-                .search_counted(&query, &dir, limit, deep, sealed)
+                .search_counted(&query, &dir, limit, deep, seal)
                 .and_then(|found| {
                     let hits = &found.hits;
                     if hits.is_empty() && dir.trim().is_empty() && !deep {
@@ -805,12 +866,12 @@ fn call_tool(
                             let _ = store.deep_searched(who, &query, &reason, &Utc::now());
                             return Ok(format!("{DEEP_REASON}\n\n{}", found_lines(&found)));
                         }
-                        if store.working_answers(&query, sealed)? {
+                        if store.working_answers(&query, seal)? {
                             let working =
-                                store.search_counted(&query, "", limit, false, sealed)?;
+                                store.search_counted(&query, "", limit, false, seal)?;
                             return Ok(format!("{DEEP_HELD}\n\n{}", found_lines(&working)));
                         }
-                        let working = store.search(&query, "", 1, false, sealed)?;
+                        let working = store.search(&query, "", 1, false, seal)?;
                         let why = if working.is_empty() { DEEP_EMPTY } else { DEEP_WEAK };
                         return Ok(format!("{why}\n\n{}", found_lines(&found)));
                     }
@@ -828,7 +889,7 @@ fn call_tool(
             } else {
                 NoteKind::parse(optional("kind")).and_then(|kind| {
                     let kind = match kind {
-                        NoteKind::Lesson if sealed => NoteKind::LessonViaDoor,
+                        NoteKind::Lesson if untrusted => NoteKind::LessonViaDoor,
                         kind => kind,
                     };
                     let note = Note {
@@ -838,6 +899,7 @@ fn call_tool(
                         text: &body,
                         topic: optional("topic"),
                         origin: optional("origin"),
+                        personal: flag("personal"),
                     };
                     store.remember(&note, &Utc::now()).map(|done| match done {
                         Remembered::New(path) => format!("remembered: {path}"),
@@ -857,6 +919,7 @@ fn call_tool(
                 session: optional("session"),
                 device: optional("device"),
                 project: optional("project"),
+                personal: flag("personal"),
             };
             store
                 .log(&log, &Utc::now())
@@ -1063,6 +1126,110 @@ mod tests {
 
     fn text(reply: &Value) -> &str {
         reply["content"][0]["text"].as_str().unwrap()
+    }
+
+    /// A store with one personal page, one project page and an index for each.
+    fn two_kinds_of_memory(t: &Temp) -> Store {
+        let s = t.store();
+        for (path, body) in [
+            ("MEMORY.md", "# MEMORY\n- [Boat app](wiki/boat.md)\n"),
+            ("wiki/boat.md", "The zebra boat app ships in May.\n"),
+            ("personal/index.md", "- [Dentist](notes/dentist.md)\n"),
+            (
+                "personal/notes/dentist.md",
+                "Dentist, zebra street, 3 May.\n",
+            ),
+        ] {
+            let path = t.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        kinds::set(&t.0, "assistant", Kind::Personal).unwrap();
+        s
+    }
+
+    #[test]
+    fn personal_memory_goes_by_the_type_of_agent() {
+        let t = Temp::new();
+        let s = two_kinds_of_memory(&t);
+        let page = json!({ "path": "personal/notes/dentist.md" });
+        let find = json!({ "query": "zebra" });
+        for store in [s, t.store().scanning()] {
+            let index = call(&store, "assistant", "index", json!({}));
+            assert!(text(&index).contains("wiki/boat.md") && text(&index).contains("Dentist"));
+            assert!(text(&call(&store, "assistant", "read", page.clone())).contains("3 May"));
+            assert!(text(&call(&store, "assistant", "search", find.clone())).contains("dentist"));
+
+            // An agent nobody has given a type, whatever it is called.
+            for who in ["claude", "newcomer"] {
+                assert!(!text(&call(&store, who, "index", json!({}))).contains("entist"));
+                assert!(!text(&call(&store, who, "list", json!({}))).contains("personal"));
+                let hits = call(&store, who, "search", find.clone());
+                assert!(text(&hits).contains("boat") && !text(&hits).contains("entist"));
+                for (tool, args) in [
+                    ("read", page.clone()),
+                    (
+                        "read",
+                        json!({ "path": "personal/index.md", "from_line": 1 }),
+                    ),
+                    ("list", json!({ "dir": "personal" })),
+                    ("search", json!({ "query": "zebra", "dir": "personal" })),
+                    (
+                        "search",
+                        json!({ "query": "zebra", "dir": "personal/notes/dentist.md" }),
+                    ),
+                    (
+                        "read",
+                        json!({ "path": "personal/index.md", "user_asked": " " }),
+                    ),
+                ] {
+                    let refused = call(&store, who, tool, args);
+                    assert_eq!(refused["isError"], true, "{tool}: {refused}");
+                    assert!(!text(&refused).contains("3 May"));
+                }
+            }
+        }
+        assert!(!t.0.join("personal/logs").exists());
+    }
+
+    #[test]
+    fn any_agent_may_open_personal_memory_when_the_user_asks_and_it_is_logged() {
+        let t = Temp::new();
+        let s = two_kinds_of_memory(&t);
+        let asked = "when is my dentist?";
+        let hits = call(
+            &s,
+            "claude",
+            "search",
+            json!({ "query": "dentist", "user_asked": asked }),
+        );
+        assert!(text(&hits).contains("3 May"), "{hits}");
+        let read = json!({ "path": "personal/notes/dentist.md", "user_asked": asked });
+        assert!(text(&call(&s, "claude", "read", read)).contains("3 May"));
+        let day = Utc::now().date();
+        let log = fs::read_to_string(t.0.join(format!("personal/logs/{day}/opened.log"))).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains("claude opened") && log.contains(asked));
+        // It opened those calls, not the ones after.
+        let after = call(&s, "claude", "search", json!({ "query": "dentist" }));
+        assert!(!text(&after).contains("3 May"));
+    }
+
+    #[test]
+    fn a_personal_note_or_log_is_filed_apart_and_a_lesson_cannot_be_one() {
+        let t = Temp::new();
+        let s = two_kinds_of_memory(&t);
+        let note = json!({ "text": "Quokka club on Fridays.", "personal": true });
+        let saved = call(&s, "claude", "remember", note.clone());
+        assert!(text(&saved).starts_with("remembered: personal/inbox/"));
+        assert!(text(&call(&s, "claude", "remember", note)).starts_with("already"));
+        let log = json!({ "summary": "Quokka talk.", "session": "abc", "personal": true });
+        assert!(text(&call(&s, "assistant", "log", log)).starts_with("logged: personal/logs/"));
+        let find = json!({ "query": "quokka", "deep": true, "reason": "test" });
+        assert!(!text(&call(&s, "claude", "search", find.clone())).contains("Friday"));
+        assert!(text(&call(&s, "assistant", "search", find)).contains("Friday"));
+        let lesson = json!({ "text": "x", "kind": "lesson", "personal": true });
+        assert_eq!(call(&s, "claude", "remember", lesson)["isError"], true);
     }
 
     #[test]

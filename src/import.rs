@@ -75,6 +75,7 @@ pub fn run(paths: &[String], sink: &Sink, said_by: &str) -> Result<Report, Strin
                     text: &text,
                     topic: Some(&topic),
                     origin: Some(&origin),
+                    personal: false,
                 };
                 let done = store
                     .remember(&note, &Utc::now())

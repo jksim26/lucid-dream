@@ -6,7 +6,7 @@
 //! (`search-eval.tsv` by default), never in this repository, because the
 //! questions and answers are the user's own memory.
 
-use crate::store::Store;
+use crate::store::{Seal, Store};
 
 /// How many of the first files a search returns are looked at.
 const TOP: usize = 5;
@@ -78,10 +78,10 @@ pub fn run(store: &Store, questions: &str) -> Result<String, String> {
 /// search: working memory, or everything when working memory has no answer.
 fn top_files(store: &Store, query: &str) -> Result<Vec<String>, String> {
     let deep = !store
-        .working_answers(query, false)
+        .working_answers(query, Seal::OPEN)
         .map_err(|e| e.to_string())?;
     let hits = store
-        .search(query, "", 200, deep, false)
+        .search(query, "", 200, deep, Seal::OPEN)
         .map_err(|e| e.to_string())?;
     let mut files: Vec<String> = Vec::new();
     for hit in hits {

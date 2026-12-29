@@ -89,8 +89,8 @@ pub struct Found {
 pub struct Scope<'a> {
     /// Leave out the archive, logs and messages.
     pub working_only: bool,
-    /// Leave out session records.
-    pub sealed: bool,
+    /// What the caller may not see.
+    pub seal: crate::store::Seal,
     /// Only files under this folder (relative, forward slashes), if any.
     pub folder: Option<&'a str>,
 }
@@ -463,8 +463,15 @@ impl Index {
         if scope.working_only {
             all.push(flag(f.deep, 0));
         }
-        if scope.sealed {
+        if scope.seal.records {
             all.push(flag(f.record, 0));
+        }
+        if scope.seal.personal {
+            let term = Term::from_field_text(f.folder, crate::store::PERSONAL);
+            all.push((
+                Occur::MustNot,
+                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+            ));
         }
         if let Some(folder) = scope.folder {
             let term = Term::from_field_text(f.folder, folder);
