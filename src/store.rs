@@ -43,7 +43,36 @@ const MAX_HIT_CHARS: usize = 300;
 const SEARCHABLE: [&str; 2] = ["md", "txt"];
 /// The deeper layer: what has been processed or is only evidence. A search
 /// leaves these out unless it is asked to go deep.
-const DEEP_DIRS: [&str; 4] = ["archive/", "logs/", "messages/", "handoffs/"];
+const DEEP_DIRS: [&str; 6] = [
+    "archive/",
+    "logs/",
+    "messages/",
+    "handoffs/",
+    "personal/archive/",
+    "personal/logs/",
+];
+/// Where everything about the user's own life is kept, apart from their work:
+/// its own index, pages, inbox, logs and archive.
+pub const PERSONAL: &str = "personal";
+/// The index of `personal/`, given with `MEMORY.md` to personal agents.
+pub const PERSONAL_INDEX: &str = "personal/index.md";
+
+/// What a caller may not see. Set by the server from who is asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Seal {
+    /// Session records: for an agent that came in through a door and is not trusted.
+    pub records: bool,
+    /// `personal/`: for an agent that is not of the personal type.
+    pub personal: bool,
+}
+
+impl Seal {
+    /// Sees everything: the owner, and the server's own work.
+    pub const OPEN: Seal = Seal {
+        records: false,
+        personal: false,
+    };
+}
 /// The most one call may add to a session's record.
 pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 
@@ -209,6 +238,8 @@ pub struct Note<'a> {
     pub text: &'a str,
     pub topic: Option<&'a str>,
     pub origin: Option<&'a str>,
+    /// About the user's own life, so kept in `personal/`.
+    pub personal: bool,
 }
 
 pub enum Remembered {
@@ -223,6 +254,8 @@ pub struct Log<'a> {
     pub session: Option<&'a str>,
     pub device: Option<&'a str>,
     pub project: Option<&'a str>,
+    /// About the user's own life, so kept in `personal/`.
+    pub personal: bool,
 }
 
 pub struct Store {
@@ -299,6 +332,17 @@ pub const SEALED: &str = "session records are not available through this door; t
 everything a session said and did, so only the user's own machines and trusted agents may read \
 them (the user can allow it with `lucid-dream trust add <agent>`). The session's summary, \
 beside the record, is available";
+
+pub const PERSONAL_SEALED: &str = "this is about the user's personal life, which is kept for \
+their personal agents. If the user themself asked about it in this conversation, call again \
+with `user_asked` giving their words; otherwise leave it and do not bring it up";
+
+/// True for `personal` itself and anything in it.
+pub fn is_personal(rel: &str) -> bool {
+    rel.split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(PERSONAL))
+}
 
 /// True for a session's full record. The name is judged on the real file,
 /// after links and letter case are resolved, and anywhere in the name, so
@@ -413,17 +457,26 @@ impl Store {
             .join("/")
     }
 
-    pub fn read(&self, rel: &str) -> Result<String, StoreError> {
-        self.read_as(rel, false)
-    }
-
-    /// Read a file. `sealed` is true for a caller that may not see session
-    /// records: an agent that came in through a door and is not trusted.
-    pub fn read_as(&self, rel: &str, sealed: bool) -> Result<String, StoreError> {
-        let path = self.resolve(rel)?;
-        if sealed && is_record(&path) {
+    /// Refuse a caller what its seal covers. Judged on the real path, after
+    /// links are resolved, so no other spelling gets around it.
+    fn allow(&self, real: &Path, seal: Seal) -> Result<(), StoreError> {
+        if seal.personal && is_personal(&self.rel(real)) {
+            return Err(StoreError::Invalid(PERSONAL_SEALED.into()));
+        }
+        if seal.records && is_record(real) {
             return Err(StoreError::Invalid(SEALED.into()));
         }
+        Ok(())
+    }
+
+    pub fn read(&self, rel: &str) -> Result<String, StoreError> {
+        self.read_as(rel, Seal::OPEN)
+    }
+
+    /// Read a file, unless `seal` keeps it from the caller.
+    pub fn read_as(&self, rel: &str, seal: Seal) -> Result<String, StoreError> {
+        let path = self.resolve(rel)?;
+        self.allow(&path, seal)?;
         let meta = fs::metadata(&path)?;
         if !meta.is_file() {
             return Err(StoreError::BadPath(format!("{rel} is not a file")));
@@ -441,15 +494,13 @@ impl Store {
     pub fn read_lines(
         &self,
         rel: &str,
-        sealed: bool,
+        seal: Seal,
         from: usize,
         count: usize,
     ) -> Result<String, StoreError> {
         use std::io::BufRead;
         let path = self.resolve(rel)?;
-        if sealed && is_record(&path) {
-            return Err(StoreError::Invalid(SEALED.into()));
-        }
+        self.allow(&path, seal)?;
         if !fs::metadata(&path)?.is_file() {
             return Err(StoreError::BadPath(format!("{rel} is not a file")));
         }
@@ -476,15 +527,16 @@ impl Store {
     /// Every file under `dir` (the whole store when empty), sorted by path.
     #[cfg(test)]
     pub fn list(&self, dir: &str) -> Result<Vec<Entry>, StoreError> {
-        self.list_as(dir, false)
+        self.list_as(dir, Seal::OPEN)
     }
 
-    /// As `list`, leaving session records out for a `sealed` caller.
-    pub fn list_as(&self, dir: &str, sealed: bool) -> Result<Vec<Entry>, StoreError> {
+    /// As `list`, leaving out what `seal` keeps from the caller.
+    pub fn list_as(&self, dir: &str, seal: Seal) -> Result<Vec<Entry>, StoreError> {
         let start = self.resolve(dir)?;
+        self.allow(&start, seal)?;
         let mut files = Vec::new();
         self.walk(&start, &mut files)?;
-        files.retain(|file| !(sealed && is_record(file)));
+        files.retain(|file| self.allow(file, seal).is_ok());
         files.sort();
         files.truncate(MAX_LIST_ENTRIES);
         Ok(files
@@ -523,9 +575,22 @@ impl Store {
         check_name("source", note.source)?;
         check_name("said_by", note.said_by)?;
         let text = check_text(note.text)?;
+        if note.personal && !matches!(note.kind, NoteKind::Fact) {
+            return Err(StoreError::Invalid(
+                "a lesson is shown to every agent, so it cannot be personal; leave the personal \
+                 part out, or save it as a separate personal note"
+                    .into(),
+            ));
+        }
         let hash = &sha256_hex(format!("{}\n{text}", note.said_by).as_bytes())[..12];
         let suffix = format!("-{hash}.md");
-        for dir in ["inbox", "archive"] {
+        // A personal note sent before without the mark is kept again, apart.
+        let kept: &[&str] = if note.personal {
+            &[PERSONAL]
+        } else {
+            &["inbox", "archive", PERSONAL]
+        };
+        for dir in kept {
             let dir = self.root.join(dir);
             if !dir.is_dir() {
                 continue;
@@ -558,7 +623,12 @@ impl Store {
             }
         }
         body.push_str(&format!("---\n\n{text}\n"));
-        let rel = format!("inbox/{}-{}{suffix}", now.compact(), note.source);
+        let folder = if note.personal {
+            "personal/inbox"
+        } else {
+            "inbox"
+        };
+        let rel = format!("{folder}/{}-{}{suffix}", now.compact(), note.source);
         self.create(&rel, &body, false)?;
         Ok(Remembered::New(rel))
     }
@@ -588,7 +658,12 @@ impl Store {
             }
         }
         body.push_str(&format!("---\n\n{text}\n"));
-        let rel = format!("logs/{}/{name}", now.date());
+        let folder = if log.personal {
+            "personal/logs"
+        } else {
+            "logs"
+        };
+        let rel = format!("{folder}/{}/{name}", now.date());
         self.create(&rel, &body, true)?;
         Ok(rel)
     }
@@ -641,18 +716,25 @@ impl Store {
 
     /// Note that `who` went past working memory and why, in
     /// `logs/<date>/deep-searches.log`: one line per search. The file is not
-    /// searchable, so the words searched for never come back as hits.
+    /// searchable, so the words searched for never come back as hits. For a
+    /// caller who saw `personal/` it is in `personal/logs/`: words may tell.
     pub fn deep_searched(
         &self,
         who: &str,
         query: &str,
         reason: &str,
+        seal: Seal,
         now: &Utc,
     ) -> Result<(), StoreError> {
         check_name("agent", who)?;
+        let logs = if seal.personal {
+            "logs"
+        } else {
+            "personal/logs"
+        };
         let path = self
             .root
-            .join(format!("logs/{}/deep-searches.log", now.date()));
+            .join(format!("{logs}/{}/deep-searches.log", now.date()));
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -670,12 +752,38 @@ impl Store {
         Ok(())
     }
 
+    /// Note that `who`, not a personal agent, opened `personal/` because the
+    /// user asked, in `personal/logs/<date>/opened.log`: one line per call.
+    pub fn personal_opened(
+        &self,
+        who: &str,
+        what: &str,
+        asked: &str,
+        now: &Utc,
+    ) -> Result<(), StoreError> {
+        check_name("agent", who)?;
+        let dir = self.root.join(format!("personal/logs/{}", now.date()));
+        fs::create_dir_all(&dir)?;
+        let line = format!(
+            "{} {who} opened {}; the user asked: {}\n",
+            now.iso(),
+            field(what),
+            field(asked)
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("opened.log"))?
+            .write_all(line.as_bytes())?;
+        Ok(())
+    }
+
     /// The page about the project a session works in, found from the name
     /// of its folder: a page in `wiki/` or `notes/` named like the folder,
     /// one whose `Also called:` line lists it, or one whose name the folder's
     /// name starts with ("claude-trading" for a folder "claude-trading-team").
     /// Returns the page's path and text.
-    pub fn project_page(&self, folder: &str, sealed: bool) -> Option<(String, String)> {
+    pub fn project_page(&self, folder: &str, seal: Seal) -> Option<(String, String)> {
         let name = folder
             .trim()
             .trim_end_matches(['/', '\\'])
@@ -702,7 +810,7 @@ impl Store {
         let page = |path: &Path| {
             let rel = self.rel(path);
             // Read as the caller may read: a sealed door gets no session record.
-            self.read_as(&rel, sealed).ok().map(|text| (rel, text))
+            self.read_as(&rel, seal).ok().map(|text| (rel, text))
         };
         if let Some(path) = pages.iter().find(|path| stem(path) == wanted) {
             return page(path);
@@ -761,9 +869,9 @@ impl Store {
         dir: &str,
         limit: usize,
         deep: bool,
-        sealed: bool,
+        seal: Seal,
     ) -> Result<Vec<Hit>, StoreError> {
-        self.search_counted(query, dir, limit, deep, sealed)
+        self.search_counted(query, dir, limit, deep, seal)
             .map(|found| found.hits)
     }
 
@@ -780,9 +888,9 @@ impl Store {
         dir: &str,
         limit: usize,
         deep: bool,
-        sealed: bool,
+        seal: Seal,
     ) -> Result<Search, StoreError> {
-        let mut found = self.scan(&query_terms(query), dir, deep, sealed)?;
+        let mut found = self.scan(&query_terms(query), dir, deep, seal)?;
         let words: Vec<String> = slug(query).split('-').map(str::to_string).collect();
         // Stable: the order `scan` gave holds within each group.
         found.sort_by_key(|file| std::cmp::Reverse(named_by(&words, &file.path)));
@@ -793,13 +901,13 @@ impl Store {
     /// least half of the query's terms, rounded up. A file that has only one
     /// common word out of several does not count, so the deeper layer is not
     /// held back by it.
-    pub fn working_answers(&self, query: &str, sealed: bool) -> Result<bool, StoreError> {
+    pub fn working_answers(&self, query: &str, seal: Seal) -> Result<bool, StoreError> {
         let terms = query_terms(query);
         if terms.is_empty() {
             return Ok(false);
         }
         let needed = terms.len().div_ceil(2);
-        let found = self.scan(&terms, "", false, sealed)?;
+        let found = self.scan(&terms, "", false, seal)?;
         Ok(found.first().is_some_and(|file| file.terms >= needed))
     }
 
@@ -810,14 +918,14 @@ impl Store {
         terms: &[String],
         dir: &str,
         deep: bool,
-        sealed: bool,
+        seal: Seal,
     ) -> Result<Vec<Matched>, StoreError> {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
         if !self.scan_only {
             if let Some(index) = crate::index::for_root(&self.root) {
-                match self.indexed(&index, terms, dir, deep, sealed) {
+                match self.indexed(&index, terms, dir, deep, seal) {
                     Ok(found) => return Ok(found),
                     // A path error is the caller's; anything else falls back to the scan.
                     Err(IndexedError::Store(e)) => return Err(e),
@@ -830,12 +938,13 @@ impl Store {
         }
         let working_only = dir.trim().is_empty() && !deep;
         let start = self.resolve(dir)?;
+        self.allow(&start, seal)?;
         let mut files = Vec::new();
         self.walk(&start, &mut files)?;
         files.sort();
         let mut found: Vec<Matched> = Vec::new();
         for file in files {
-            if !searchable(&file) || (sealed && is_record(&file)) {
+            if !searchable(&file) || self.allow(&file, seal).is_err() {
                 continue;
             }
             let rel = self.rel(&file);
@@ -888,9 +997,10 @@ impl Store {
         terms: &[String],
         dir: &str,
         deep: bool,
-        sealed: bool,
+        seal: Seal,
     ) -> Result<Vec<Matched>, IndexedError> {
         let start = self.resolve(dir).map_err(IndexedError::Store)?;
+        self.allow(&start, seal).map_err(IndexedError::Store)?;
         // Looking for changed files means visiting every file, so it is done
         // at most every few seconds, and at once after the server wrote one.
         if let Some(writes) = index.due() {
@@ -903,7 +1013,7 @@ impl Store {
         let folder = (!under.is_empty() && only_file.is_none()).then_some(under.as_str());
         let scope = crate::index::Scope {
             working_only: dir.trim().is_empty() && !deep,
-            sealed,
+            seal,
             folder,
         };
         // Terms with no word in them (punctuation alone) are left to the scan,
@@ -929,6 +1039,10 @@ impl Store {
         let mut by_file: Vec<(String, File)> = Vec::new();
         for piece in pieces {
             if only_file.as_ref().is_some_and(|f| *f != piece.path) {
+                continue;
+            }
+            // The index knows the folder by its exact spelling only.
+            if seal.personal && is_personal(&piece.path) {
                 continue;
             }
             let at = match by_file.iter().position(|(p, _)| *p == piece.path) {
@@ -2503,6 +2617,12 @@ mod message_tests {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// An untrusted agent at a door.
+    const NO_RECORDS: Seal = Seal {
+        records: true,
+        personal: false,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -2618,6 +2738,7 @@ pub mod tests {
             text,
             topic: Some("lang\nx: y"),
             origin: None,
+            personal: false,
         }
     }
 
@@ -2698,6 +2819,7 @@ pub mod tests {
             session: Some("ab/../12"),
             device: Some("mac"),
             project: None,
+            personal: false,
         };
         let first = s.log(&log("one"), &now).unwrap();
         let second = s.log(&log("two"), &now).unwrap();
@@ -2713,6 +2835,7 @@ pub mod tests {
             session: None,
             device: None,
             project: None,
+            personal: false,
         };
         assert_ne!(s.log(&loose, &now).unwrap(), first);
         assert_eq!(s.list("logs").unwrap().len(), 2);
@@ -2722,13 +2845,19 @@ pub mod tests {
     fn searches_case_insensitively_with_a_limit() {
         let t = Temp::new();
         let s = t.store();
-        let hits = s.search("RUST", "", 10, false, false).unwrap();
+        let hits = s.search("RUST", "", 10, false, Seal::OPEN).unwrap();
         assert_eq!(hits.len(), 2);
         // The page the search names comes before the index that lists it.
         assert_eq!((hits[0].path.as_str(), hits[0].line), ("notes/rust.md", 1));
-        assert_eq!(s.search("rust", "", 1, false, false).unwrap().len(), 1);
-        assert!(s.search("  ", "", 10, false, false).unwrap().is_empty());
-        assert!(s.search(" , ", "", 10, false, false).unwrap().is_empty());
+        assert_eq!(s.search("rust", "", 1, false, Seal::OPEN).unwrap().len(), 1);
+        assert!(s
+            .search("  ", "", 10, false, Seal::OPEN)
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .search(" , ", "", 10, false, Seal::OPEN)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2743,16 +2872,18 @@ pub mod tests {
         )
         .unwrap();
         // Words separated by spaces count one by one.
-        let hits = s.search("deploy policy", "", 10, false, false).unwrap();
+        let hits = s
+            .search("deploy policy", "", 10, false, Seal::OPEN)
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "wiki/z.md");
         // A quoted phrase is matched whole.
         assert!(s
-            .search("\"deploy policy\"", "", 10, false, false)
+            .search("\"deploy policy\"", "", 10, false, Seal::OPEN)
             .unwrap()
             .is_empty());
         let hits = s
-            .search("Release, deploy , ship", "", 10, false, false)
+            .search("Release, deploy , ship", "", 10, false, Seal::OPEN)
             .unwrap();
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         // z.md matches all three words, a.md one: z.md first despite its name.
@@ -2779,7 +2910,7 @@ pub mod tests {
         .unwrap();
         let query = "lucid-dream paid product price customers \"personal user\"";
         for s in [t.store(), t.store().scanning()] {
-            let found = s.search_counted(query, "", 50, false, false).unwrap();
+            let found = s.search_counted(query, "", 50, false, Seal::OPEN).unwrap();
             assert_eq!(found.hits.len(), 50);
             // The page the search names comes first, and its best line is kept
             // though thirty weaker ones stand before it.
@@ -2792,14 +2923,14 @@ pub mod tests {
             }
             assert_eq!(found.left_out, 32 + 4 * 30 - 50);
             // With room for one page only, the pages with no line are named.
-            let few = s.search_counted(query, "", 5, false, false).unwrap();
+            let few = s.search_counted(query, "", 5, false, Seal::OPEN).unwrap();
             assert!(few.hits.iter().all(|h| h.path == "wiki/lucid-dream.md"));
             assert_eq!(few.unseen.len(), 4);
         }
         // Naming a page does not make a weak match count as an answer.
         assert!(!t
             .store()
-            .working_answers("bim one two three", false)
+            .working_answers("bim one two three", Seal::OPEN)
             .unwrap());
     }
 
@@ -2815,26 +2946,29 @@ pub mod tests {
         )
         .unwrap();
         // Stemming: only the index finds "trade" for "trading".
-        let hits = s.search("trading", "", 10, false, false).unwrap();
+        let hits = s.search("trading", "", 10, false, Seal::OPEN).unwrap();
         assert_eq!((hits[0].path.as_str(), hits[0].line), ("wiki/desk.md", 2));
         assert!(Store::open(&t.0)
             .unwrap()
             .scanning()
-            .search("trading", "", 10, false, false)
+            .search("trading", "", 10, false, Seal::OPEN)
             .unwrap()
             .is_empty());
         // An id matches whole.
-        let hits = s.search("#541", "", 10, false, false).unwrap();
+        let hits = s.search("#541", "", 10, false, Seal::OPEN).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].line, 1);
         // Changed and deleted files are followed.
         fs::write(t.0.join("wiki/desk.md"), "Nothing here now.\n").unwrap();
         assert!(s
-            .search("trading", "", 10, false, false)
+            .search("trading", "", 10, false, Seal::OPEN)
             .unwrap()
             .is_empty());
         fs::remove_file(t.0.join("wiki/prs.md")).unwrap();
-        assert!(s.search("#541", "", 10, false, false).unwrap().is_empty());
+        assert!(s
+            .search("#541", "", 10, false, Seal::OPEN)
+            .unwrap()
+            .is_empty());
         assert!(t.0.join(".lucid/index/manifest.json").exists());
     }
 
@@ -2852,7 +2986,7 @@ pub mod tests {
         assert!(root.join(".lucid/index/manifest.json").exists());
         drop(first);
         // A term with no word in it is matched by the scan.
-        let hits = s.search("(", "", 10, false, false).unwrap();
+        let hits = s.search("(", "", 10, false, Seal::OPEN).unwrap();
         assert!(hits.iter().any(|h| h.path == "wiki/a.md"));
     }
 
@@ -2885,8 +3019,8 @@ pub mod tests {
             ("gamma", "notes/a.md", false),
         ] {
             assert_eq!(
-                lines(s.search(query, dir, 10, deep, false).unwrap()),
-                lines(scan.search(query, dir, 10, deep, false).unwrap()),
+                lines(s.search(query, dir, 10, deep, Seal::OPEN).unwrap()),
+                lines(scan.search(query, dir, 10, deep, Seal::OPEN).unwrap()),
                 "{query} in {dir:?}"
             );
         }
@@ -2901,7 +3035,12 @@ pub mod tests {
         fs::write(t.0.join(".lucid/index/manifest.json"), "not json").unwrap();
         fs::write(t.0.join(".lucid/index/meta.json"), "garbage").unwrap();
         let s = t.store();
-        assert_eq!(s.search("trading", "", 10, false, false).unwrap().len(), 1);
+        assert_eq!(
+            s.search("trading", "", 10, false, Seal::OPEN)
+                .unwrap()
+                .len(),
+            1
+        );
         // Another process holding the writer: this one scans and still answers.
         let root = fs::canonicalize(&t.0).unwrap();
         let first = crate::index::for_root(&root).expect("the first opener writes");
@@ -2912,7 +3051,12 @@ pub mod tests {
         // Rebuilding refuses too, and leaves the live index alone.
         assert!(crate::index::rebuild(&root, &files).is_err());
         assert!(root.join(".lucid/index/manifest.json").exists());
-        assert_eq!(s.search("trading", "", 10, false, false).unwrap().len(), 1);
+        assert_eq!(
+            s.search("trading", "", 10, false, Seal::OPEN)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2935,11 +3079,13 @@ pub mod tests {
         let s = t.store();
         fs::create_dir_all(t.0.join("wiki")).unwrap();
         fs::write(t.0.join("wiki/zoo.md"), "The zebra lives here.\n").unwrap();
-        assert!(s.working_answers("zebra", false).unwrap());
-        assert!(s.working_answers("zebra okapi", false).unwrap());
-        assert!(!s.working_answers("zebra okapi giraffe", false).unwrap());
-        assert!(!s.working_answers("okapi", false).unwrap());
-        assert!(!s.working_answers(" , ", false).unwrap());
+        assert!(s.working_answers("zebra", Seal::OPEN).unwrap());
+        assert!(s.working_answers("zebra okapi", Seal::OPEN).unwrap());
+        assert!(!s
+            .working_answers("zebra okapi giraffe", Seal::OPEN)
+            .unwrap());
+        assert!(!s.working_answers("okapi", Seal::OPEN).unwrap());
+        assert!(!s.working_answers(" , ", Seal::OPEN).unwrap());
     }
 
     #[test]
@@ -2956,7 +3102,7 @@ pub mod tests {
             fs::write(t.0.join(dir).join("x.md"), "the zebra detail\n").unwrap();
         }
         let paths = |deep, dir| -> Vec<String> {
-            let hits = s.search("zebra", dir, 10, deep, false).unwrap();
+            let hits = s.search("zebra", dir, 10, deep, Seal::OPEN).unwrap();
             hits.into_iter().map(|h| h.path).collect()
         };
         // Notes not yet dreamed are working memory; processed ones are not.
@@ -2978,22 +3124,26 @@ pub mod tests {
             session: Some("s1"),
             device: None,
             project: None,
+            personal: false,
         };
         let summary = s.log(&log, &now).unwrap();
 
         // Open callers see both; a sealed one sees the summary only.
-        assert!(s.read_as(&record, false).is_ok());
-        assert_eq!(s.search("zebra", "", 10, true, false).unwrap().len(), 2);
-        assert_eq!(s.list_as("logs", false).unwrap().len(), 2);
-        assert!(s.read_as(&summary, true).is_ok());
+        assert!(s.read_as(&record, Seal::OPEN).is_ok());
+        assert_eq!(
+            s.search("zebra", "", 10, true, Seal::OPEN).unwrap().len(),
+            2
+        );
+        assert_eq!(s.list_as("logs", Seal::OPEN).unwrap().len(), 2);
+        assert!(s.read_as(&summary, NO_RECORDS).is_ok());
         let sealed: Vec<String> = s
-            .search("zebra", "logs", 10, true, true)
+            .search("zebra", "logs", 10, true, NO_RECORDS)
             .unwrap()
             .into_iter()
             .map(|h| h.path)
             .collect();
         assert!(sealed.len() == 1 && sealed[0] == summary);
-        let listed = s.list_as("logs", true).unwrap();
+        let listed = s.list_as("logs", NO_RECORDS).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, summary);
         // However the path is spelled.
@@ -3003,7 +3153,7 @@ pub mod tests {
             format!("./{record}"),
             record.replace("logs/", "logs/./"),
         ] {
-            match s.read_as(&spelling, true) {
+            match s.read_as(&spelling, NO_RECORDS) {
                 Err(StoreError::Invalid(why)) => assert_eq!(why, SEALED),
                 Err(StoreError::NotFound(_)) => {} // a case-sensitive disk
                 other => panic!("{spelling}: {:?}", other.map(|_| "read")),
@@ -3024,29 +3174,30 @@ pub mod tests {
         let rel = "logs/d/s-claude.record.md";
         assert!(matches!(s.read(rel), Err(StoreError::TooLarge(_))));
         assert_eq!(
-            s.read_lines(rel, false, 39_999, 5).unwrap(),
+            s.read_lines(rel, Seal::OPEN, 39_999, 5).unwrap(),
             format!(
                 "{rel} lines 39999-40000:\nline 39999 of the record\nline 40000 of the record\n"
             )
         );
         assert!(s
-            .read_lines(rel, false, 0, 1)
+            .read_lines(rel, Seal::OPEN, 0, 1)
             .unwrap()
             .ends_with("line 1 of the record\n"));
         assert_eq!(
-            s.read_lines(rel, false, 50_000, 5).unwrap(),
+            s.read_lines(rel, Seal::OPEN, 50_000, 5).unwrap(),
             format!("{rel} has no line 50000")
         );
         // Asking for everything still stops at the size a whole read allows.
         assert!(
-            s.read_lines(rel, false, 1, 1_000_000).unwrap().len() <= MAX_READ_BYTES as usize + 80
+            s.read_lines(rel, Seal::OPEN, 1, 1_000_000).unwrap().len()
+                <= MAX_READ_BYTES as usize + 80
         );
         // The seal and the path rules hold for a ranged read too.
         assert!(matches!(
-            s.read_lines(rel, true, 1, 5),
+            s.read_lines(rel, NO_RECORDS, 1, 5),
             Err(StoreError::Invalid(_))
         ));
-        assert!(s.read_lines("../x", false, 1, 5).is_err());
+        assert!(s.read_lines("../x", Seal::OPEN, 1, 5).is_err());
     }
 
     #[test]
@@ -3078,6 +3229,7 @@ pub mod tests {
             session: Some("ab12"),
             device: None,
             project: None,
+            personal: false,
         };
         assert_ne!(s.log(&log, &now).unwrap(), first);
     }

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.30.0 (2026-12-29)
+
+- Personal memory is kept apart from work. What concerns the user's own life
+  lives in `personal/`, with its own index, and is given only to agents of the
+  personal type. Other agents do not see it in the index, in lists or in
+  searches; if the user asks one of them, it passes the user's words as
+  `user_asked`, and that call is let in and logged.
+- Agents have a type, set by the user with `lucid-dream type <agent>
+  personal|work`, or `--type` on `pair` and `token add`. Every agent is a work
+  agent until then, so set your personal ones when you upgrade.
+- `remember` and `log` take `personal`. The dream sorts notes that were not
+  marked, and the first dream after upgrading sorts the pages already there.
+- A dream that fails or is killed part way is undone file by file before the
+  next one starts, so a half-done sort is never taken for a finished one.
+  What arrived while it ran stays, and what was undone is kept in git under
+  `refs/lucid/undone/`.
+
 ## 0.29.0 (2026-12-28)
 
 - Hand-offs: the new `handoff` tool leaves work that one agent claims and

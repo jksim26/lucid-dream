@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
-use crate::store::{lesson_rules, LESSONS, MAX_RULES, MAX_RULES_CHARS};
+use crate::store::{lesson_rules, LESSONS, MAX_RULES, MAX_RULES_CHARS, PERSONAL_INDEX};
 use crate::util::{git, Utc};
 
 const PROMPT: &str = include_str!("dream_prompt.md");
@@ -62,6 +62,12 @@ fn status_file(root: &Path) -> std::path::PathBuf {
 
 fn lock_file(root: &Path) -> std::path::PathBuf {
     root.join(".lucid").join("dream.lock")
+}
+
+/// There from just before the agent starts until its work is committed or
+/// undone. Found at the start of a dream, it means the last one was killed.
+fn open_file(root: &Path) -> std::path::PathBuf {
+    root.join(".lucid").join("dream-open")
 }
 
 pub fn status(root: &Path) -> Option<Status> {
@@ -315,11 +321,26 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
             root.display()
         )
     })?;
+    // A dream that was killed left its work half done: start from what was
+    // there before it, or facts it had taken out but not yet put elsewhere
+    // would be missing, and a first sort begun would look finished.
+    if !dry_run && open_file(root).exists() {
+        undo(root)?;
+        let _ = fs::remove_file(open_file(root));
+    }
     let today = Utc::now().date();
-    let inbox = count_files(&root.join("inbox"));
+    let inbox: usize = INBOXES
+        .iter()
+        .map(|(from, _)| count_files(&root.join(from)))
+        .sum();
     let dirty = !git(root, &["status", "--porcelain"])?.trim().is_empty();
     let also = std::env::var(ALSO_ENV).unwrap_or_default();
-    if inbox == 0 && !dirty && also.trim().is_empty() {
+    // Pages from before `personal/` still wait to be sorted.
+    let unsorted = !root.join(PERSONAL_INDEX).exists()
+        && ["notes", "wiki"]
+            .iter()
+            .any(|dir| count_files(&root.join(dir)) > 0);
+    if inbox == 0 && !dirty && !unsorted && also.trim().is_empty() {
         return Ok("nothing to dream: the inbox is empty and no logs are new".into());
     }
 
@@ -356,6 +377,7 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
 
     println!("dreaming over {inbox} inbox notes...");
     let noted = inbox_files(root);
+    fs::write(open_file(root), "").map_err(|e| format!("cannot mark the dream begun: {e}"))?;
     first_success(&attempts, root)?;
     // An agent that exits cleanly having written nothing (out of quota, say)
     // has not dreamt: leave its notes in the inbox for the next run.
@@ -376,6 +398,7 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
     let restored = restore_deleted(root)?;
     let stat = git(root, &["diff", "--cached", "--shortstat"])?;
     if stat.trim().is_empty() {
+        let _ = fs::remove_file(open_file(root));
         return Ok("dream made no changes".into());
     }
     let mut message = format!("dream: {today}\n\n{}", stat.trim());
@@ -387,6 +410,7 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
         ));
     }
     git(root, &["commit", "-q", "-m", &message])?;
+    let _ = fs::remove_file(open_file(root));
 
     let index_lines = fs::read_to_string(root.join("MEMORY.md"))
         .map(|t| t.lines().count())
@@ -413,6 +437,12 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
                 rules.len()
             );
         }
+    }
+    if root.join(PERSONAL_INDEX).is_file() && crate::kinds::personal(root).is_empty() {
+        eprintln!(
+            "warning: no agent is shown {PERSONAL_INDEX}; name your personal ones with \
+             `lucid-dream type <agent> personal --root <dir>`"
+        );
     }
     if !restored.is_empty() {
         eprintln!(
@@ -595,13 +625,11 @@ fn first_success(attempts: &[Attempt], root: &Path) -> Result<(), String> {
             Ok(status) => format!("{program} failed ({status})"),
             Err(e) => format!("cannot run {program}: {e}"),
         };
-        // Undo edits to tracked files. Untracked files stay, so a note that
-        // arrived while dreaming is never lost.
-        git(root, &["reset", "-q"])?;
-        git(root, &["checkout", "--", "."])?;
+        undo(root)?;
         eprintln!("{failure}");
         failures.push(failure);
     }
+    let _ = fs::remove_file(open_file(root));
     Err(format!("{}; memory left as it was", failures.join("; ")))
 }
 
@@ -640,9 +668,110 @@ fn run_agent(
     child.wait()
 }
 
-/// Names of the notes directly in `inbox/`.
-fn inbox_files(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(root.join("inbox"))
+/// Where only the dream writes. Notes, logs, messages and hand-offs arrive
+/// elsewhere, also while a dream runs.
+const DREAMT: [&str; 12] = [
+    "MEMORY.md",
+    "lessons.md",
+    "open-questions.md",
+    "notes/",
+    "wiki/",
+    "digest/",
+    "archive/",
+    PERSONAL_INDEX,
+    "personal/open-questions.md",
+    "personal/notes/",
+    "personal/digest/",
+    "personal/archive/",
+];
+
+/// Undo a dream that failed or was killed, file by file: what it changed or
+/// moved is put back, and what it added is taken away. Nothing that arrived
+/// since it began is touched. All of it is kept in git first, under
+/// `refs/lucid/undone/`.
+fn undo(root: &Path) -> Result<(), String> {
+    git(root, &["add", "-A"])?;
+    let mut diff = vec!["diff", "--cached", "--name-status"];
+    diff.extend(["--no-renames", "-z", "HEAD"]);
+    let changes = git(root, &diff)?;
+    let (mut back, mut new) = (Vec::new(), Vec::new());
+    let mut tokens = changes.split('\0');
+    while let (Some(status), Some(path)) = (tokens.next(), tokens.next()) {
+        let dreamt = DREAMT
+            .iter()
+            .any(|own| path == *own || (own.ends_with('/') && path.starts_with(own)));
+        match status {
+            // Nothing but a dream moves files, so any that is gone comes back.
+            "D" => back.push((path, true)),
+            "A" if dreamt => new.push(path),
+            _ if dreamt => back.push((path, false)),
+            _ => {}
+        }
+    }
+    if back.is_empty() && new.is_empty() {
+        return Ok(());
+    }
+    let tree = git(root, &["write-tree"])?;
+    let note = "what an unfinished dream left, before it was undone";
+    let kept = git(
+        root,
+        &["commit-tree", tree.trim(), "-p", "HEAD", "-m", note],
+    )?;
+    let kept = kept.trim();
+    let name = format!("refs/lucid/undone/{}-{}", Utc::now().compact(), &kept[..8]);
+    git(root, &["update-ref", &name, kept])?;
+    eprintln!("undid an unfinished dream; what it left is kept as {name}");
+
+    for path in &new {
+        let from = root.join(path);
+        // A note that arrived after the dream began, and that it archived, is
+        // not in the commit before it: back to the inbox, not away.
+        let late = INBOXES.iter().find_map(|(inbox, archive)| {
+            let name = path.strip_prefix(archive)?.strip_prefix('/')?;
+            if name.contains('/') {
+                return None;
+            }
+            let known = back.iter().any(|(b, _)| b.rsplit('/').next() == Some(name));
+            (!known).then(|| root.join(inbox).join(name))
+        });
+        match late {
+            Some(to) if !to.exists() => fs::rename(&from, to),
+            // Only a copy: the note itself is still in the inbox.
+            _ => fs::remove_file(&from),
+        }
+        .map_err(|e| format!("cannot undo {path}: {e}"))?;
+    }
+    // Staged above; left there, the next intake would find nothing to commit.
+    for paths in new.chunks(50) {
+        let mut args = vec!["--literal-pathspecs", "rm", "-q", "--cached"];
+        args.extend(["--ignore-unmatch", "--"]);
+        args.extend(paths);
+        git(root, &args)?;
+    }
+    // One that was gone and is there again was written since: it stays.
+    back.retain(|(path, gone)| !(*gone && root.join(path).exists()));
+    let back: Vec<&str> = back.iter().map(|(path, _)| *path).collect();
+    for paths in back.chunks(50) {
+        let mut args = vec!["--literal-pathspecs", "checkout", "-q", "HEAD", "--"];
+        args.extend(paths);
+        git(root, &args)?;
+    }
+    Ok(())
+}
+
+/// Where raw notes arrive, and where each goes once dreamt over.
+const INBOXES: [(&str, &str); 2] = [
+    ("inbox", "archive/inbox"),
+    ("personal/inbox", "personal/archive/inbox"),
+];
+
+/// Names of the notes directly in each inbox, in the order of `INBOXES`.
+fn inbox_files(root: &Path) -> [Vec<String>; 2] {
+    INBOXES.map(|(inbox, _)| notes_in(&root.join(inbox)))
+}
+
+fn notes_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -658,29 +787,50 @@ fn inbox_files(root: &Path) -> Vec<String> {
 /// agent did not: some agents run in a sandbox that refuses `git mv`, and a
 /// note left behind would be dreamt over again every night. Notes that
 /// arrived while dreaming are not in `noted` and stay for next time.
-fn archive_inbox(root: &Path, noted: &[String]) -> Result<Vec<String>, String> {
-    let (inbox, archive) = (root.join("inbox"), root.join("archive").join("inbox"));
+fn archive_inbox(root: &Path, noted: &[Vec<String>; 2]) -> Result<Vec<String>, String> {
     let mut moved = Vec::new();
-    for name in noted {
-        let (from, to) = (inbox.join(name), archive.join(name));
-        if !from.is_file() || to.exists() {
-            continue;
+    for ((inbox, archive), names) in INBOXES.iter().zip(noted) {
+        for name in names {
+            let from = root.join(inbox).join(name);
+            let to = root.join(archive).join(name);
+            if !from.is_file() || to.exists() {
+                continue;
+            }
+            fs::create_dir_all(root.join(archive))
+                .and_then(|_| fs::rename(&from, &to))
+                .map_err(|e| format!("cannot archive {inbox}/{name}: {e}"))?;
+            moved.push(name.clone());
         }
-        fs::create_dir_all(&archive)
-            .and_then(|_| fs::rename(&from, &to))
-            .map_err(|e| format!("cannot archive inbox/{name}: {e}"))?;
-        moved.push(name.clone());
     }
     Ok(moved)
 }
 
 /// Nothing is hard-deleted: any staged deletion that is not a move is undone.
+/// A page moved to `personal/` and rewritten there looks like a deletion too;
+/// its original is kept in `personal/archive/`, not back where all agents see it.
 fn restore_deleted(root: &Path) -> Result<Vec<String>, String> {
     let staged = git(root, &["diff", "--cached", "--name-status", "-M", "-z"])?;
     let deleted = deleted_paths(&staged);
+    // The faintest likeness, to tell where a rewritten page went.
+    let faint = git(root, &["diff", "--cached", "--name-status", "-M5%", "-z"])?;
+    let faint: Vec<&str> = faint.split('\0').collect();
     for path in &deleted {
         git(root, &["reset", "-q", "HEAD", "--", path])?;
         git(root, &["checkout", "--", path])?;
+        let page = ["notes/", "wiki/"]
+            .iter()
+            .find_map(|dir| path.strip_prefix(dir));
+        let renamed = faint
+            .windows(3)
+            .any(|w| w[0].starts_with('R') && w[1] == path && w[2].starts_with("personal/"));
+        let to = format!("personal/archive/{path}");
+        let same_name = page.is_some_and(|p| root.join("personal/notes").join(p).is_file());
+        if (renamed || same_name) && !root.join(&to).exists() {
+            fs::create_dir_all(root.join(&to).parent().unwrap_or(root))
+                .and_then(|_| fs::rename(root.join(path), root.join(&to)))
+                .map_err(|e| format!("cannot archive {path}: {e}"))?;
+            git(root, &["add", "-A", "--", path, &to])?;
+        }
     }
     Ok(deleted)
 }
@@ -874,7 +1024,7 @@ mod tests {
         fs::write(store.join("inbox/a.md"), "note a\n").unwrap();
         fs::write(store.join("inbox/b.md"), "note b\n").unwrap();
         let noted = inbox_files(&store);
-        assert_eq!(noted, ["a.md", "b.md"]);
+        assert_eq!(noted[0], ["a.md", "b.md"]);
 
         // The agent archived one itself; a third note arrived while it worked.
         fs::create_dir_all(store.join("archive/inbox")).unwrap();
@@ -886,7 +1036,14 @@ mod tests {
             fs::read_to_string(store.join("archive/inbox/b.md")).unwrap(),
             "note b\n"
         );
-        assert_eq!(inbox_files(&store), ["late.md"]);
+        assert_eq!(inbox_files(&store)[0], ["late.md"]);
+
+        // A personal note left behind stays on the personal side.
+        fs::write(store.join("personal/inbox/p.md"), "x\n").unwrap();
+        let noted = inbox_files(&store);
+        assert_eq!(noted[1], ["p.md"]);
+        assert_eq!(archive_inbox(&store, &noted).unwrap(), ["late.md", "p.md"]);
+        assert!(store.join("personal/archive/inbox/p.md").is_file());
     }
 
     #[test]
@@ -945,6 +1102,44 @@ mod tests {
         run_recorded(&store, "hand").unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_dream_after_a_killed_one_sorts_again_and_loses_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Temp::new();
+        let store = before_the_first_sort(&t);
+        let script = |name: &str, body: &str| {
+            let file = t.0.join(name);
+            fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            file.display().to_string()
+        };
+        // Killed part way: the mark is there, and nobody cleaned up.
+        fs::write(open_file(&store), "").unwrap();
+        half_a_sort(&store);
+        let sort = "test ! -e personal/index.md || exit 4\n\
+             mkdir -p personal/notes archive/inbox\n\
+             echo index > personal/index.md\n\
+             git mv notes/dentist.md personal/notes/dentist.md\n\
+             echo 'The user has a dog.' > personal/notes/dog.md\n\
+             echo 'The boat ships in May.' > wiki/boat.md";
+        std::env::set_var("LUCID_DREAM_CMD", script("sort.sh", sort));
+        let done = run_recorded(&store, "timer");
+        std::env::remove_var("LUCID_DREAM_CMD");
+        done.unwrap();
+        assert!(!open_file(&store).exists());
+        let read = |path: &str| fs::read_to_string(store.join(path)).unwrap();
+        assert_eq!(read("personal/notes/dentist.md"), "Dentist on 3 May.\n");
+        assert!(!store.join("notes/dentist.md").exists());
+        assert!(read("personal/notes/dog.md").contains("dog"));
+        // Both notes were dreamt over; the log and the message are whole.
+        assert_eq!(read("archive/inbox/a.md"), "note a\n");
+        assert_eq!(read("archive/inbox/late.md"), "late\n");
+        assert_eq!(read("logs/s.record.md"), "said one\nsaid two\n");
+        assert_eq!(read("messages/m.md"), "hello\n");
+        assert!(git(&store, &["status", "--porcelain"]).unwrap().is_empty());
+    }
+
     #[test]
     fn deleted_files_come_back_and_moves_stay() {
         let t = Temp::new();
@@ -971,6 +1166,122 @@ mod tests {
             "keep me\n"
         );
         assert!(store.join("archive/inbox/a.md").exists() && !store.join("inbox/a.md").exists());
+    }
+
+    /// A store with a page of each kind, committed, as a dream finds it.
+    fn before_the_first_sort(t: &Temp) -> std::path::PathBuf {
+        let store = t.0.join("store");
+        init::run(&store).unwrap();
+        git(&store, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&store, &["config", "user.name", "test"]).unwrap();
+        for (path, body) in [
+            ("inbox/a.md", "note a\n"),
+            ("logs/s.record.md", "said one\n"),
+            ("notes/dentist.md", "Dentist on 3 May.\n"),
+            (
+                "wiki/boat.md",
+                "The boat ships in May. The user has a dog.\n",
+            ),
+        ] {
+            fs::write(store.join(path), body).unwrap();
+        }
+        git(&store, &["add", "-A"]).unwrap();
+        git(&store, &["commit", "-q", "-m", "intake"]).unwrap();
+        store
+    }
+
+    /// Half of a first sort, and what arrives while it runs.
+    fn half_a_sort(store: &Path) {
+        for dir in ["personal/notes", "archive/inbox"] {
+            fs::create_dir_all(store.join(dir)).unwrap();
+        }
+        fs::write(store.join("personal/index.md"), "# Personal\n").unwrap();
+        for (from, to) in [
+            ("notes/dentist.md", "personal/notes/dentist.md"),
+            ("inbox/a.md", "archive/inbox/a.md"),
+        ] {
+            git(store, &["mv", from, to]).unwrap();
+        }
+        // Taken out of the page, and not yet written anywhere else.
+        fs::write(store.join("wiki/boat.md"), "The boat ships in May.\n").unwrap();
+        fs::write(store.join("inbox/late.md"), "late\n").unwrap();
+        fs::write(store.join("messages/m.md"), "hello\n").unwrap();
+        fs::write(store.join("logs/s.record.md"), "said one\nsaid two\n").unwrap();
+    }
+
+    fn assert_as_before(store: &Path) {
+        let read = |path: &str| fs::read_to_string(store.join(path)).unwrap();
+        assert_eq!(read("notes/dentist.md"), "Dentist on 3 May.\n");
+        assert!(read("wiki/boat.md").contains("dog"));
+        assert_eq!(read("inbox/a.md"), "note a\n");
+        assert!(!store.join("archive/inbox/a.md").exists());
+        assert!(!store.join("personal/notes/dentist.md").exists());
+        // Its absence is what makes the next dream sort again.
+        assert!(!store.join(PERSONAL_INDEX).exists());
+        // What arrived meanwhile is still there.
+        assert_eq!(read("inbox/late.md"), "late\n");
+        assert_eq!(read("logs/s.record.md"), "said one\nsaid two\n");
+        assert_eq!(read("messages/m.md"), "hello\n");
+        // Git sees only what arrived, so the next intake is a plain commit.
+        let status = git(store, &["status", "--porcelain"]).unwrap();
+        for line in status.lines() {
+            let arrived = ["inbox/late.md", "messages/m.md", "logs/s.record.md"];
+            assert!(arrived.iter().any(|path| line.ends_with(path)), "{status}");
+        }
+        // And what was undone can be looked at.
+        let kept = git(store, &["for-each-ref", "refs/lucid/undone"]).unwrap();
+        assert_eq!(kept.lines().count(), 1, "{kept}");
+    }
+
+    #[test]
+    fn a_half_done_sort_is_undone_and_what_arrived_stays() {
+        let t = Temp::new();
+        let store = before_the_first_sort(&t);
+        half_a_sort(&store);
+        // A late note the dream archived goes back to the inbox.
+        fs::rename(
+            store.join("inbox/late.md"),
+            store.join("archive/inbox/late.md"),
+        )
+        .unwrap();
+        undo(&store).unwrap();
+        assert_as_before(&store);
+        assert!(!store.join("archive/inbox/late.md").exists());
+        // Nothing more to undo.
+        undo(&store).unwrap();
+        assert_as_before(&store);
+    }
+
+    #[test]
+    fn a_page_rewritten_on_the_personal_side_does_not_come_back_in_sight() {
+        let t = Temp::new();
+        let store = before_the_first_sort(&t);
+        fs::create_dir_all(store.join("personal/notes")).unwrap();
+        fs::remove_file(store.join("notes/dentist.md")).unwrap();
+        let rewritten = "# Teeth\n\nEverything about appointments, in other words.\n";
+        fs::write(store.join("personal/notes/dentist.md"), rewritten).unwrap();
+        fs::remove_file(store.join("wiki/boat.md")).unwrap();
+        git(&store, &["add", "-A"]).unwrap();
+        restore_deleted(&store).unwrap();
+        assert!(!store.join("notes/dentist.md").exists());
+        let kept = store.join("personal/archive/notes/dentist.md");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "Dentist on 3 May.\n");
+        assert!(store.join("wiki/boat.md").exists());
+        git(&store, &["commit", "-q", "-m", "sorted"]).unwrap();
+
+        // Under another name, and with much added.
+        fs::write(store.join("notes/run.md"), "Runs 5 km on Sundays.\n").unwrap();
+        git(&store, &["add", "-A"]).unwrap();
+        git(&store, &["commit", "-q", "-m", "one more"]).unwrap();
+        fs::remove_file(store.join("notes/run.md")).unwrap();
+        let more = format!("Runs 5 km on Sundays.\n{}", "A line added.\n".repeat(9));
+        fs::write(store.join("personal/notes/sport.md"), more).unwrap();
+        git(&store, &["add", "-A"]).unwrap();
+        assert_eq!(restore_deleted(&store).unwrap(), ["notes/run.md"]);
+        assert!(!store.join("notes/run.md").exists());
+        assert!(store.join("personal/archive/notes/run.md").exists());
+        git(&store, &["commit", "-q", "-m", "sorted"]).unwrap();
+        assert!(git(&store, &["status", "--porcelain"]).unwrap().is_empty());
     }
 
     #[test]

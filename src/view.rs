@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::handoff::{self, State};
 use crate::oauth::{escape, random};
-use crate::store::{is_deep, Store, StoreError, INDEX, LESSONS};
+use crate::store::{is_deep, Seal, Store, StoreError, INDEX, LESSONS};
 use crate::util::{sha256_hex, unix_now};
 
 /// The name its sign-in codes are made under (see `pair`).
@@ -32,9 +32,10 @@ const SEARCH_LINES: usize = 100;
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The folders with a list, and what each is called on the page.
-const FOLDERS: [(&str, &str); 8] = [
+const FOLDERS: [(&str, &str); 9] = [
     ("wiki", "Wiki"),
     ("notes", "Notes"),
+    ("personal", "Personal"),
     ("inbox", "Inbox"),
     ("handoffs", "Hand-offs"),
     ("digest", "Digests"),
@@ -111,6 +112,15 @@ pub fn cookie(value: &str, secure: bool) -> String {
 }
 
 // ---------------------------------------------------------------- pages --
+
+/// What the page keeps back. The owner is reading, so nothing personal is;
+/// `sealed` is for records on a page the internet reaches.
+fn seal(sealed: bool) -> Seal {
+    Seal {
+        records: sealed,
+        personal: false,
+    }
+}
 
 const STYLE: &str = "\
 :root{color-scheme:light dark;--ink:#1f2328;--soft:#626a73;--line:#d9dde1;--paper:#fff;--tint:#f4f5f6;--link:#0a58a8}\
@@ -228,12 +238,12 @@ pub fn file(store: &Store, path: &str, sealed: bool, from: usize) -> Result<Stri
     let whole = if from > 1 {
         Err(StoreError::TooLarge(String::new()))
     } else {
-        store.read_as(path, sealed)
+        store.read_as(path, seal(sealed))
     };
     let text = match whole {
         Ok(text) => text,
         Err(StoreError::TooLarge(_)) => {
-            let text = store.read_lines(path, sealed, from, MAX_LINES)?;
+            let text = store.read_lines(path, seal(sealed), from, MAX_LINES)?;
             let next = format!("{}?from={}", href(path), from.max(1) + MAX_LINES);
             let body = format!(
                 "<h1>{0}</h1><p class=\"soft\">This file is long, so it is shown \
@@ -310,7 +320,7 @@ pub fn folder(store: &Store, dir: &str, sealed: bool) -> Option<String> {
         .collect();
     // Pages by name; what is dated, newest first.
     files.sort();
-    if !matches!(dir, "wiki" | "notes") {
+    if !matches!(dir, "wiki" | "notes" | "personal") {
         files.reverse();
     }
     let total = files.len();
@@ -405,7 +415,7 @@ fn hand_offs(store: &Store) -> String {
 pub fn search(store: &Store, query: &str, deep: bool, sealed: bool) -> String {
     let query = query.trim();
     let mut body = String::from("<h1>Search</h1>");
-    let found = store.search_counted(query, "", SEARCH_LINES, deep, sealed);
+    let found = store.search_counted(query, "", SEARCH_LINES, deep, seal(sealed));
     match found {
         _ if query.is_empty() => body.push_str("<p>Type some words to look for.</p>"),
         Err(e) => body.push_str(&format!(

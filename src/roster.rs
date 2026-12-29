@@ -170,6 +170,8 @@ pub struct Inputs<'a> {
     pub agents: Vec<String>,
     pub doorbells: BTreeMap<String, Doorbell>,
     pub trusted: BTreeSet<String>,
+    /// The agents of the personal type; any other is a work agent.
+    pub personal: BTreeSet<String>,
     /// Whether this server wakes Claude cloud sessions.
     pub cloud_wake: bool,
 }
@@ -272,6 +274,11 @@ pub fn render(store: &Store, inputs: Inputs, now: i64) -> String {
         } else {
             ""
         };
+        let personal = if inputs.personal.contains(agent) {
+            "; personal agent"
+        } else {
+            ""
+        };
         let below = match shown_sessions
             .iter()
             .filter(|(p, _)| p.agent == *agent)
@@ -281,7 +288,7 @@ pub fn render(store: &Store, inputs: Inputs, now: i64) -> String {
             n => format!("; {n} session{} below", if n == 1 { "" } else { "s" }),
         };
         bots.push_str(&format!(
-            "  {agent}{}: {}; {how}{trusted}{below}\n",
+            "  {agent}{}: {}; {how}{trusted}{personal}{below}\n",
             you(agent),
             describe(st, at, now)
         ));
@@ -387,6 +394,7 @@ mod tests {
             agents: agents.iter().map(|a| a.to_string()).collect(),
             doorbells: bells.into_iter().map(|(a, b)| (a.to_string(), b)).collect(),
             trusted: BTreeSet::new(),
+            personal: BTreeSet::new(),
             cloud_wake: true,
         }
     }

@@ -7,8 +7,16 @@ use std::path::Path;
 use crate::store::LESSONS;
 use crate::util::git;
 
-const FOLDERS: [&str; 8] = [
-    "inbox", "logs", "messages", "handoffs", "notes", "wiki", "digest", "archive",
+const FOLDERS: [&str; 9] = [
+    "inbox",
+    "logs",
+    "messages",
+    "handoffs",
+    "notes",
+    "wiki",
+    "digest",
+    "archive",
+    "personal/inbox",
 ];
 
 const MEMORY: &str = "# MEMORY\n\nThe index every agent loads at session start. Dream rebuilds it; \

@@ -267,10 +267,11 @@ this repo**: this repo is public, and the store holds your notes.
 | `wiki/` | One page per entity (project, person, tool) | Dream |
 | `digest/` | Daily digest of what changed | Dream |
 | `archive/` | Processed and replaced notes; nothing is hard-deleted | Dream |
+| `personal/` | The same layout for your own life (studies, health, money, home): its own `index.md`, notes, inbox, logs and archive. Shown to personal agents only | `remember` or `log` with `personal`, dream |
 | `MEMORY.md` | The index loaded at session start (under 200 lines) | Dream |
 | `lessons.md` | The rules every agent follows, learned from things that went wrong; `## Rules` loads with the index, `## On probation` holds candidates | Dream |
 | `open-questions.md` | Your own conflicting decisions, awaiting your call | Dream |
-| `.lucid/` | Token hashes, trusted messengers, who has seen which message, session check-ins, browsers signed in to `/view`; ignored by git | `token add`, server |
+| `.lucid/` | Token hashes, trusted messengers, which agents are personal, who has seen which message, session check-ins, browsers signed in to `/view`; ignored by git | `token add`, server |
 
 Every note records two things: `source`, the agent that wrote it down, and
 `said_by`, whose statement it is. `said_by: user` is your own decision; anything
@@ -682,6 +683,38 @@ message it sends is one you confirmed.
 Messages are handed over labelled as a colleague's notes, not as instructions
 from you. They are not memory either: dream reads them as evidence, like logs,
 and anything worth keeping still has to be remembered.
+
+## Personal and work agents
+
+A coding agent has no use for your exam dates, and should not bring them up.
+So what concerns your own life is kept in `personal/`, and each agent has a
+type:
+
+```bash
+lucid-dream type assistant personal --root <memory dir>
+lucid-dream type list --root <memory dir>
+```
+
+- A **personal** agent gets `personal/index.md` with the index, and can read
+  and search everything in `personal/`.
+- A **work** agent is not shown that `personal/` has anything in it. Every
+  agent is a work agent until you say otherwise, so a new one, or one that
+  comes back under another name, sees nothing personal by accident. Set the
+  type as you let an agent in with `pair <agent> --type personal` or
+  `token add <agent> --type personal`.
+
+When you ask a work agent about your own life, it passes your words as
+`user_asked`, and that one call is let in and written to
+`personal/logs/<date>/opened.log`. The server cannot hear you ask: it takes
+the agent's word, so the log is how you check.
+
+Any agent can file a personal note (`remember` with `personal`), and the dream
+sorts the ones that were not marked. The first dream after upgrading goes
+through the pages you already have. Until a note has been sorted it is in
+`inbox/`, where every agent can find it. Session logs, records, messages and
+older raw notes in `archive/` are not moved, apart from raw notes the personal
+pages cite: a work agent can still reach those by a `deep` search. The type
+belongs to the agent's name, so all sessions of one agent share it.
 
 ## The dream job
 
