@@ -12,6 +12,10 @@
   agent until then, so set your personal ones when you upgrade.
 - `remember` and `log` take `personal`. The dream sorts notes that were not
   marked, and the first dream after upgrading sorts the pages already there.
+- A dream that fails or is killed part way is undone file by file before the
+  next one starts, so a half-done sort is never taken for a finished one.
+  What arrived while it ran stays, and what was undone is kept in git under
+  `refs/lucid/undone/`.
 
 ## 0.29.0 (2026-12-28)
 
