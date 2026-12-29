@@ -716,18 +716,25 @@ impl Store {
 
     /// Note that `who` went past working memory and why, in
     /// `logs/<date>/deep-searches.log`: one line per search. The file is not
-    /// searchable, so the words searched for never come back as hits.
+    /// searchable, so the words searched for never come back as hits. For a
+    /// caller who saw `personal/` it is in `personal/logs/`: words may tell.
     pub fn deep_searched(
         &self,
         who: &str,
         query: &str,
         reason: &str,
+        seal: Seal,
         now: &Utc,
     ) -> Result<(), StoreError> {
         check_name("agent", who)?;
+        let logs = if seal.personal {
+            "logs"
+        } else {
+            "personal/logs"
+        };
         let path = self
             .root
-            .join(format!("logs/{}/deep-searches.log", now.date()));
+            .join(format!("{logs}/{}/deep-searches.log", now.date()));
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -1032,6 +1039,10 @@ impl Store {
         let mut by_file: Vec<(String, File)> = Vec::new();
         for piece in pieces {
             if only_file.as_ref().is_some_and(|f| *f != piece.path) {
+                continue;
+            }
+            // The index knows the folder by its exact spelling only.
+            if seal.personal && is_personal(&piece.path) {
                 continue;
             }
             let at = match by_file.iter().position(|(p, _)| *p == piece.path) {

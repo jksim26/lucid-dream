@@ -335,7 +335,12 @@ fn dream(root: &Path, dry_run: bool) -> Result<String, String> {
         .sum();
     let dirty = !git(root, &["status", "--porcelain"])?.trim().is_empty();
     let also = std::env::var(ALSO_ENV).unwrap_or_default();
-    if inbox == 0 && !dirty && also.trim().is_empty() {
+    // Pages from before `personal/` still wait to be sorted.
+    let unsorted = !root.join(PERSONAL_INDEX).exists()
+        && ["notes", "wiki"]
+            .iter()
+            .any(|dir| count_files(&root.join(dir)) > 0);
+    if inbox == 0 && !dirty && !unsorted && also.trim().is_empty() {
         return Ok("nothing to dream: the inbox is empty and no logs are new".into());
     }
 
@@ -697,9 +702,9 @@ fn undo(root: &Path) -> Result<(), String> {
             .any(|own| path == *own || (own.ends_with('/') && path.starts_with(own)));
         match status {
             // Nothing but a dream moves files, so any that is gone comes back.
-            "D" => back.push(path),
+            "D" => back.push((path, true)),
             "A" if dreamt => new.push(path),
-            _ if dreamt => back.push(path),
+            _ if dreamt => back.push((path, false)),
             _ => {}
         }
     }
@@ -723,13 +728,16 @@ fn undo(root: &Path) -> Result<(), String> {
         // not in the commit before it: back to the inbox, not away.
         let late = INBOXES.iter().find_map(|(inbox, archive)| {
             let name = path.strip_prefix(archive)?.strip_prefix('/')?;
-            let known = back.iter().any(|b| b.rsplit('/').next() == Some(name));
+            if name.contains('/') {
+                return None;
+            }
+            let known = back.iter().any(|(b, _)| b.rsplit('/').next() == Some(name));
             (!known).then(|| root.join(inbox).join(name))
         });
         match late {
             Some(to) if !to.exists() => fs::rename(&from, to),
-            Some(_) => Ok(()),
-            None => fs::remove_file(&from),
+            // Only a copy: the note itself is still in the inbox.
+            _ => fs::remove_file(&from),
         }
         .map_err(|e| format!("cannot undo {path}: {e}"))?;
     }
@@ -740,6 +748,9 @@ fn undo(root: &Path) -> Result<(), String> {
         args.extend(paths);
         git(root, &args)?;
     }
+    // One that was gone and is there again was written since: it stays.
+    back.retain(|(path, gone)| !(*gone && root.join(path).exists()));
+    let back: Vec<&str> = back.iter().map(|(path, _)| *path).collect();
     for paths in back.chunks(50) {
         let mut args = vec!["--literal-pathspecs", "checkout", "-q", "HEAD", "--"];
         args.extend(paths);
@@ -800,16 +811,21 @@ fn archive_inbox(root: &Path, noted: &[Vec<String>; 2]) -> Result<Vec<String>, S
 fn restore_deleted(root: &Path) -> Result<Vec<String>, String> {
     let staged = git(root, &["diff", "--cached", "--name-status", "-M", "-z"])?;
     let deleted = deleted_paths(&staged);
+    // The faintest likeness, to tell where a rewritten page went.
+    let faint = git(root, &["diff", "--cached", "--name-status", "-M5%", "-z"])?;
+    let faint: Vec<&str> = faint.split('\0').collect();
     for path in &deleted {
         git(root, &["reset", "-q", "HEAD", "--", path])?;
         git(root, &["checkout", "--", path])?;
         let page = ["notes/", "wiki/"]
             .iter()
             .find_map(|dir| path.strip_prefix(dir));
+        let renamed = faint
+            .windows(3)
+            .any(|w| w[0].starts_with('R') && w[1] == path && w[2].starts_with("personal/"));
         let to = format!("personal/archive/{path}");
-        if page.is_some_and(|page| root.join("personal/notes").join(page).is_file())
-            && !root.join(&to).exists()
-        {
+        let same_name = page.is_some_and(|p| root.join("personal/notes").join(p).is_file());
+        if (renamed || same_name) && !root.join(&to).exists() {
             fs::create_dir_all(root.join(&to).parent().unwrap_or(root))
                 .and_then(|_| fs::rename(root.join(path), root.join(&to)))
                 .map_err(|e| format!("cannot archive {path}: {e}"))?;
@@ -1251,9 +1267,21 @@ mod tests {
         let kept = store.join("personal/archive/notes/dentist.md");
         assert_eq!(fs::read_to_string(kept).unwrap(), "Dentist on 3 May.\n");
         assert!(store.join("wiki/boat.md").exists());
-        let staged = git(&store, &["diff", "--cached", "--name-only"]).unwrap();
-        assert!(staged.contains("personal/archive/notes/dentist.md"));
-        assert!(!staged.contains("wiki/boat.md"));
+        git(&store, &["commit", "-q", "-m", "sorted"]).unwrap();
+
+        // Under another name, and with much added.
+        fs::write(store.join("notes/run.md"), "Runs 5 km on Sundays.\n").unwrap();
+        git(&store, &["add", "-A"]).unwrap();
+        git(&store, &["commit", "-q", "-m", "one more"]).unwrap();
+        fs::remove_file(store.join("notes/run.md")).unwrap();
+        let more = format!("Runs 5 km on Sundays.\n{}", "A line added.\n".repeat(9));
+        fs::write(store.join("personal/notes/sport.md"), more).unwrap();
+        git(&store, &["add", "-A"]).unwrap();
+        assert_eq!(restore_deleted(&store).unwrap(), ["notes/run.md"]);
+        assert!(!store.join("notes/run.md").exists());
+        assert!(store.join("personal/archive/notes/run.md").exists());
+        git(&store, &["commit", "-q", "-m", "sorted"]).unwrap();
+        assert!(git(&store, &["status", "--porcelain"]).unwrap().is_empty());
     }
 
     #[test]

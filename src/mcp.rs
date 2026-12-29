@@ -863,7 +863,7 @@ fn call_tool(
                     if hits.iter().any(|h| crate::store::is_deep(&h.path)) {
                         if !reason.is_empty() {
                             // A search is never lost because its note could not be written.
-                            let _ = store.deep_searched(who, &query, &reason, &Utc::now());
+                            let _ = store.deep_searched(who, &query, &reason, seal, &Utc::now());
                             return Ok(format!("{DEEP_REASON}\n\n{}", found_lines(&found)));
                         }
                         if store.working_answers(&query, seal)? {
@@ -1228,6 +1228,11 @@ mod tests {
         let find = json!({ "query": "quokka", "deep": true, "reason": "test" });
         assert!(!text(&call(&s, "claude", "search", find.clone())).contains("Friday"));
         assert!(text(&call(&s, "assistant", "search", find)).contains("Friday"));
+        // The words a personal agent searched for are not in the shared log.
+        let day = Utc::now().date();
+        let log = |dir| fs::read_to_string(t.0.join(format!("{dir}/{day}/deep-searches.log")));
+        assert!(!log("logs").unwrap_or_default().contains("assistant"));
+        assert!(log("personal/logs").unwrap().contains("assistant"));
         let lesson = json!({ "text": "x", "kind": "lesson", "personal": true });
         assert_eq!(call(&s, "claude", "remember", lesson)["isError"], true);
     }
