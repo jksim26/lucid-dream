@@ -1,16 +1,19 @@
-//! OAuth for direct ChatGPT and Meta Muse connections, served on one door.
+//! OAuth for direct ChatGPT, Meta Muse and Google Gemini connections, served
+//! on one door.
 //!
-//! ChatGPT's "Add custom MCP server" and Muse's custom connectors sign in
-//! with OAuth only, and a door
+//! ChatGPT's "Add custom MCP server" and Muse's and Gemini's custom connectors
+//! sign in with OAuth only, and a door
 //! takes only its own bearer token. So for one owner, lucid-dream is its own
 //! authorization server: the login page asks for a one-time code from
-//! `lucid-dream pair chatgpt|muse --oauth`, which only someone at the machine
+//! `lucid-dream pair chatgpt|muse|gemini --oauth`, which only someone at the machine
 //! that holds the memory can make. ChatGPT registers by its Client ID Metadata
-//! Document on chatgpt.com, either client by dynamic registration limited to
+//! Document on chatgpt.com, any client by dynamic registration limited to
 //! its own known callbacks; it proves the code with PKCE S256 and gets an
 //! opaque access token and a refresh token that changes on every use. The
 //! callback a sign-in returns to names the agent: a chatgpt.com callback signs
-//! in `chatgpt`, Meta's agent.meta.ai callback signs in `muse`. Every request
+//! in `chatgpt`, Meta's agent.meta.ai callback signs in `muse`, and the one
+//! Google callback the owner saved with `lucid-dream oauth allow` signs in
+//! `gemini`. Every request
 //! to `/oauth/mcp` then runs as that agent, sealed like a door.
 //!
 //! Only hashes of codes and tokens are kept, in `.lucid/oauth.json`, and
@@ -43,11 +46,27 @@ pub const TOKEN_PATH: &str = "/oauth/token";
 pub const REGISTER_PATH: &str = "/oauth/register";
 pub const SCOPE: &str = "lucid-dream.chatgpt";
 /// The agents that may sign in with OAuth.
-pub const AGENTS: [&str; 2] = ["chatgpt", "muse"];
+pub const AGENTS: [&str; 3] = ["chatgpt", "muse", "gemini"];
 /// A grant or code saved before Muse could sign in was ChatGPT's.
 const FIRST_AGENT: &str = "chatgpt";
 /// The one callback Muse's connector is sent back to.
 pub const MUSE_CALLBACK: &str = "https://agent.meta.ai/api/hatch/oauth/callback";
+/// Gemini comes back through Google's sign-in relay, at an address that ends
+/// in an id for the owner's own connection. Google documents only the pattern
+/// (<https://developers.google.com/connected-apps/mcp/oauth>), so the owner
+/// saves the exact address, which the Gemini app shows as its redirect URI.
+const GEMINI_RELAY: &str = "https://oauth-redirect.googleusercontent.com/r/";
+/// Gemini registers its id at all of these at once, whichever it uses.
+const GEMINI_RELAYS: [&str; 6] = [
+    GEMINI_RELAY,
+    "https://oauth-redirect.googleusercontent.com/a/",
+    "https://oauth-redirect-sandbox.googleusercontent.com/r/",
+    "https://oauth-redirect-sandbox.googleusercontent.com/a/",
+    "https://oauth-redirect-test.googleusercontent.com/r/",
+    "https://oauth-redirect-test.googleusercontent.com/a/",
+];
+/// Where the state file keeps the owner's exact Gemini callback.
+const GEMINI_KEY: &str = "gemini_callback";
 
 const CODE_SECS: i64 = 5 * 60;
 const ACCESS_SECS: i64 = 60 * 60;
@@ -287,18 +306,70 @@ fn same(a: &str, b: &str) -> bool {
 // -------------------------------------------------------------- clients --
 
 /// The agent a callback signs in: `chatgpt` for one of the two callback paths
-/// OpenAI documents on chatgpt.com, `muse` for Meta's one callback, and none
-/// for anywhere else.
+/// OpenAI documents on chatgpt.com, `muse` for Meta's one callback, `gemini`
+/// for a custom connector's on Google's relay, and none for anywhere else.
+/// This names the agent only; `allowed_redirect` says if it may be used.
 pub fn agent_for_redirect(uri: &str) -> Option<&'static str> {
     if uri == MUSE_CALLBACK {
         return Some("muse");
     }
+    if gemini_id(uri).is_some() {
+        return Some("gemini");
+    }
     chatgpt_redirect(uri).then_some("chatgpt")
 }
 
-/// A callback a client may be sent back to.
-pub fn allowed_redirect(uri: &str) -> bool {
-    agent_for_redirect(uri).is_some()
+/// A callback a client may be sent back to. Anyone's Gemini has a callback on
+/// Google's relay, so only the one the owner saved is allowed.
+fn allowed_redirect(root: &Path, uri: &str) -> bool {
+    match agent_for_redirect(uri) {
+        Some("gemini") => gemini_callback(root).as_deref() == Some(uri),
+        agent => agent.is_some(),
+    }
+}
+
+/// The connection id in a Gemini custom connector's callback.
+fn gemini_id(uri: &str) -> Option<&str> {
+    let id = uri.strip_prefix(GEMINI_RELAY)?;
+    let own = id.strip_prefix("user_bound_custom-mcp-")?;
+    (!own.is_empty()
+        && own
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(id)
+}
+
+/// The Gemini callback the owner saved, if any.
+pub fn gemini_callback(root: &Path) -> Option<String> {
+    load(root)[GEMINI_KEY].as_str().map(str::to_string)
+}
+
+/// `lucid-dream oauth allow <url>`: let Gemini sign in at exactly this
+/// callback, in place of any saved before. True if a Gemini sign-in made at
+/// the one it replaces lives on: a grant is not tied to its callback.
+pub fn allow_gemini(root: &Path, uri: &str) -> Result<bool, String> {
+    if gemini_id(uri).is_none() {
+        return Err(format!(
+            "not a Gemini redirect URI: it starts with {GEMINI_RELAY}user_bound_custom-mcp-"
+        ));
+    }
+    let replaced = gemini_callback(root).is_some_and(|saved| saved != uri);
+    with_state(root, |state| state[GEMINI_KEY] = json!(uri))?;
+    Ok(replaced && signed_in(root).iter().any(|agent| agent == "gemini"))
+}
+
+/// Whether `redirects` is what Gemini registers for the saved callback: that
+/// one, beside nothing but the same id at Google's other relay addresses.
+fn gemini_batch(root: &Path, redirects: &[String]) -> Option<String> {
+    let saved = gemini_callback(root)?;
+    let id = gemini_id(&saved)?;
+    (redirects.contains(&saved)
+        && redirects.iter().all(|u| {
+            GEMINI_RELAYS
+                .iter()
+                .any(|relay| u.strip_prefix(relay) == Some(id))
+        }))
+    .then_some(saved)
 }
 
 fn chatgpt_redirect(uri: &str) -> bool {
@@ -421,7 +492,7 @@ fn registered_id(redirects: &[String]) -> String {
     format!("ldc_{}", URL_SAFE_NO_PAD.encode(redirects.join(" ")))
 }
 
-fn registered_redirects(client_id: &str) -> Option<Vec<String>> {
+fn registered_redirects(root: &Path, client_id: &str) -> Option<Vec<String>> {
     let encoded = client_id.strip_prefix("ldc_")?;
     let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
     let redirects: Vec<String> = String::from_utf8(bytes)
@@ -431,16 +502,16 @@ fn registered_redirects(client_id: &str) -> Option<Vec<String>> {
         .collect();
     redirects
         .iter()
-        .all(|u| allowed_redirect(u))
+        .all(|u| allowed_redirect(root, u))
         .then_some(redirects)
 }
 
 /// Where `client_id` may be sent back to.
-fn redirects_for(client_id: &str) -> Result<Vec<String>, String> {
+fn redirects_for(root: &Path, client_id: &str) -> Result<Vec<String>, String> {
     if metadata_document_id(client_id) {
         return document_for(client_id);
     }
-    registered_redirects(client_id).ok_or_else(|| "unknown client".to_string())
+    registered_redirects(root, client_id).ok_or_else(|| "unknown client".to_string())
 }
 
 /// RFC 6749 error body.
@@ -448,24 +519,47 @@ fn oauth_error(code: &str, description: &str) -> Value {
     json!({ "error": code, "error_description": description })
 }
 
-/// Dynamic client registration (RFC 7591), for the clients' own callbacks only.
-pub fn register(body: &[u8]) -> Result<Value, Value> {
-    let asked: Value = serde_json::from_slice(body)
-        .map_err(|_| oauth_error("invalid_client_metadata", "the body is not JSON"))?;
-    let redirects: Vec<String> = asked["redirect_uris"]
+fn asked_redirects(asked: &Value) -> Vec<String> {
+    asked["redirect_uris"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|u| u.as_str().unwrap_or("").to_string())
-        .collect();
-    if redirects.is_empty() || !redirects.iter().all(|u| allowed_redirect(u)) {
+        .collect()
+}
+
+/// For the log: the host and path of a callback in `body` that may not
+/// register here, never its query. A Gemini one comes first, since that is
+/// the address `oauth allow` takes.
+pub fn refused_redirect(root: &Path, body: &[u8]) -> Option<String> {
+    let asked: Value = serde_json::from_slice(body).ok()?;
+    let mut refused = asked_redirects(&asked);
+    refused.retain(|u| !allowed_redirect(root, u));
+    let first = refused.iter().find(|u| gemini_id(u).is_some());
+    let parsed = url::Url::parse(first.or(refused.first())?).ok()?;
+    Some(format!("{}{}", parsed.host_str()?, parsed.path()))
+}
+
+/// Dynamic client registration (RFC 7591), for the clients' own callbacks only.
+pub fn register(root: &Path, body: &[u8]) -> Result<Value, Value> {
+    let asked: Value = serde_json::from_slice(body)
+        .map_err(|_| oauth_error("invalid_client_metadata", "the body is not JSON"))?;
+    let asked_for = asked_redirects(&asked);
+    // Gemini asks for six callbacks and a secret. It gets a client with the
+    // one saved callback and no secret, as RFC 7591 lets a server answer;
+    // PKCE is the proof, as for every client here.
+    let gemini = gemini_batch(root, &asked_for);
+    let is_gemini = gemini.is_some();
+    let redirects = gemini.map_or(asked_for, |saved| vec![saved]);
+    if redirects.is_empty() || !redirects.iter().all(|u| allowed_redirect(root, u)) {
         return Err(oauth_error(
             "invalid_redirect_uri",
-            "only ChatGPT's and Muse's own callbacks may register here",
+            "only ChatGPT's and Muse's own callbacks, and the saved Gemini one, may register here",
         ));
     }
     match asked["token_endpoint_auth_method"].as_str() {
         None | Some("none") => {}
+        Some("client_secret_post") if is_gemini => {}
         Some(_) => {
             return Err(oauth_error(
                 "invalid_client_metadata",
@@ -561,7 +655,12 @@ pub fn check(
         }
     }
     if let Some(scope) = param(params, "scope") {
-        if !scope.split_ascii_whitespace().all(|s| s == SCOPE) {
+        // Gemini may add these two standard scopes to the one it was offered.
+        let extra = |s| request.agent == "gemini" && ["openid", "offline_access"].contains(&s);
+        if !scope
+            .split_ascii_whitespace()
+            .all(|s| s == SCOPE || extra(s))
+        {
             return there("invalid_scope");
         }
     }
@@ -569,8 +668,12 @@ pub fn check(
 }
 
 /// Check a request for real, fetching a client's metadata document if needed.
-pub fn check_request(config: &Config, params: &[(String, String)]) -> Result<Request, Refusal> {
-    check(config, params, redirects_for)
+pub fn check_request(
+    config: &Config,
+    root: &Path,
+    params: &[(String, String)],
+) -> Result<Request, Refusal> {
+    check(config, params, |client| redirects_for(root, client))
 }
 
 /// Where to send the browser back to, with `iss` always set (RFC 9207).
@@ -618,7 +721,11 @@ pub fn escape(text: &str) -> String {
 /// The login page for `agent`: the request travels in hidden fields, the
 /// owner adds the one-time code.
 pub fn login_page(params: &[(String, String)], agent: &str, problem: Option<&str>) -> String {
-    let name = if agent == "muse" { "Muse" } else { "ChatGPT" };
+    let name = match agent {
+        "muse" => "Muse",
+        "gemini" => "Gemini",
+        _ => "ChatGPT",
+    };
     let hidden: String = params
         .iter()
         .filter(|(k, _)| k != "login_code")
@@ -754,7 +861,13 @@ pub fn token(config: &Config, root: &Path, form: &[(String, String)]) -> Result<
                 // The old pair stops working the moment the new one exists.
                 let owner = grants[at]["client"].as_str().unwrap_or("").to_string();
                 let agent = grant_agent(&grants[at]).to_string();
-                let (stored, reply) = new_grant(&owner, &agent);
+                let (mut stored, mut reply) = new_grant(&owner, &agent);
+                // Google asks that Gemini's refresh token never change, only
+                // last longer: it goes on sending the first one.
+                if agent == "gemini" {
+                    stored["refresh"] = json!(hash);
+                    reply["refresh_token"] = json!(get("refresh_token"));
+                }
                 grants[at] = stored;
                 Ok(reply)
             })
@@ -811,17 +924,20 @@ pub fn status(root: &Path) -> String {
         })
     };
     format!(
-        "OAuth: {} signed-in grant(s) ({}), {} code(s) waiting",
+        "OAuth: {} signed-in grant(s) ({}), {} code(s) waiting, Gemini callback {}",
         count("grants", "refresh_expires"),
         signed_in(root).join(", "),
-        count("codes", "expires")
+        count("codes", "expires"),
+        state[GEMINI_KEY].as_str().unwrap_or("not saved")
     )
 }
 
-/// `lucid-dream oauth revoke`: every grant, client and code ends now.
+/// `lucid-dream oauth revoke`: every grant, client and code ends now. The
+/// saved Gemini callback stays: it is a setting, and signs nobody in.
 pub fn revoke(root: &Path) -> Result<(), String> {
     with_state(root, |state| {
-        *state = json!({ "codes": [], "grants": [] });
+        state["codes"] = json!([]);
+        state["grants"] = json!([]);
     })
 }
 
@@ -865,14 +981,17 @@ pub mod tests {
     /// The same for the client sent back to `redirect`.
     pub fn sign_in_at(root: &Path, redirect: &str) -> (String, Value) {
         let config = Config::new(RESOURCE).unwrap();
-        let client = register(json!({"redirect_uris": [redirect]}).to_string().as_bytes()).unwrap()
-            ["client_id"]
+        let client = register(
+            root,
+            json!({"redirect_uris": [redirect]}).to_string().as_bytes(),
+        )
+        .unwrap()["client_id"]
             .as_str()
             .unwrap()
             .to_string();
         let mut params = authorize_params(&client);
         params[2].1 = redirect.into();
-        let request = check_request(&config, &params).unwrap();
+        let request = check_request(&config, root, &params).unwrap();
         let code = grant_code(root, &request).unwrap();
         let tokens = token(
             &config,
@@ -924,8 +1043,11 @@ pub mod tests {
 
     #[test]
     fn only_chatgpt_callbacks_and_documents_are_accepted() {
-        assert!(allowed_redirect(REDIRECT));
+        let t = Temp::new();
+        let root = &t.0;
+        assert!(allowed_redirect(root, REDIRECT));
         assert!(allowed_redirect(
+            root,
             "https://chatgpt.com/connector/oauth/abc123"
         ));
         for bad in [
@@ -938,7 +1060,7 @@ pub mod tests {
             "https://chatgpt.com/connector/oauth/a/b",
             "https://chatgpt.com/elsewhere",
         ] {
-            assert!(!allowed_redirect(bad), "{bad}");
+            assert!(!allowed_redirect(root, bad), "{bad}");
         }
         assert!(metadata_document_id(
             "https://chatgpt.com/oauth/client.json"
@@ -961,38 +1083,43 @@ pub mod tests {
         let mut secret = doc.clone();
         secret["token_endpoint_auth_methods_supported"] = json!(["private_key_jwt"]);
         assert!(document_redirects(id, &secret).is_err());
-        assert!(register(b"{\"redirect_uris\":[\"https://evil.test/cb\"]}").is_err());
+        assert!(register(root, b"{\"redirect_uris\":[\"https://evil.test/cb\"]}").is_err());
     }
 
     #[test]
     fn a_bad_client_is_refused_on_the_page_and_a_bad_request_at_the_redirect() {
+        let t = Temp::new();
+        let root = &t.0;
         let config = Config::new(RESOURCE).unwrap();
         let mut params = authorize_params("unknown");
         assert!(matches!(
-            check_request(&config, &params),
+            check_request(&config, root, &params),
             Err(Refusal::Here(_))
         ));
         // A made-up registered id cannot name a callback outside chatgpt.com.
         let forged = registered_id(&["https://evil.test/cb".to_string()]);
         assert!(matches!(
-            check_request(&config, &authorize_params(&forged)),
+            check_request(&config, root, &authorize_params(&forged)),
             Err(Refusal::Here(_))
         ));
         // Registering stores nothing, so it can be repeated without limit.
         let body = json!({"redirect_uris": [REDIRECT]}).to_string();
         assert_eq!(
-            register(body.as_bytes()).unwrap()["client_id"],
-            register(body.as_bytes()).unwrap()["client_id"]
+            register(root, body.as_bytes()).unwrap()["client_id"],
+            register(root, body.as_bytes()).unwrap()["client_id"]
         );
-        let client = register(json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes()).unwrap()
-            ["client_id"]
+        let client = register(
+            root,
+            json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes(),
+        )
+        .unwrap()["client_id"]
             .as_str()
             .unwrap()
             .to_string();
         params = authorize_params(&client);
         params[2].1 = "https://chatgpt.com/connector/oauth/other".into();
         assert!(matches!(
-            check_request(&config, &params),
+            check_request(&config, root, &params),
             Err(Refusal::Here(_))
         ));
         for (i, value, error) in [
@@ -1004,7 +1131,7 @@ pub mod tests {
         ] {
             let mut p = authorize_params(&client);
             p[i].1 = value.into();
-            match check_request(&config, &p) {
+            match check_request(&config, root, &p) {
                 Err(Refusal::There(e, r)) => {
                     assert_eq!(e, error);
                     let url = back(&config, &r, &[("error", &e)]);
@@ -1017,7 +1144,7 @@ pub mod tests {
         }
         let mut twice = authorize_params(&client);
         twice.push(("client_id".into(), client.clone()));
-        assert!(check_request(&config, &twice).is_err());
+        assert!(check_request(&config, root, &twice).is_err());
     }
 
     #[test]
@@ -1063,13 +1190,17 @@ pub mod tests {
     #[test]
     fn a_code_needs_its_verifier_client_and_redirect_and_is_spent_on_any_try() {
         let t = Temp::new();
+        let root = &t.0;
         let config = Config::new(RESOURCE).unwrap();
-        let client = register(json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes()).unwrap()
-            ["client_id"]
+        let client = register(
+            root,
+            json!({"redirect_uris": [REDIRECT]}).to_string().as_bytes(),
+        )
+        .unwrap()["client_id"]
             .as_str()
             .unwrap()
             .to_string();
-        let request = check_request(&config, &authorize_params(&client)).unwrap();
+        let request = check_request(&config, root, &authorize_params(&client)).unwrap();
         for (field, value) in [
             (
                 "code_verifier",
@@ -1132,8 +1263,10 @@ pub mod tests {
         assert!(document_redirects(id, &doc).is_err());
 
         let t = Temp::new();
+        let root = &t.0;
         let config = Config::new(RESOURCE).unwrap();
         let client = register(
+            root,
             json!({"redirect_uris": [MUSE_CALLBACK]})
                 .to_string()
                 .as_bytes(),
@@ -1144,7 +1277,7 @@ pub mod tests {
             .to_string();
         let mut params = authorize_params(&client);
         params[2].1 = MUSE_CALLBACK.into();
-        let request = check_request(&config, &params).unwrap();
+        let request = check_request(&config, root, &params).unwrap();
         assert_eq!(request.agent, "muse");
         let code = grant_code(&t.0, &request).unwrap();
         let tokens = token(
@@ -1197,5 +1330,150 @@ pub mod tests {
         let access = tokens["access_token"].as_str().unwrap();
         assert_eq!(authenticate(&t.0, access).as_deref(), Some("chatgpt"));
         assert_eq!(signed_in(&t.0), ["chatgpt"]);
+    }
+    /// A made-up owner's Gemini callback, and what Gemini registers for it.
+    pub const GEMINI: &str =
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-12ab-pc_test";
+
+    pub fn gemini_registration() -> Value {
+        let id = gemini_id(GEMINI).unwrap();
+        json!({
+            "client_name": "Google",
+            "redirect_uris": GEMINI_RELAYS.map(|relay| format!("{relay}{id}")),
+            "response_types": ["code"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "client_secret_post",
+        })
+    }
+
+    #[test]
+    fn only_the_saved_gemini_callback_registers() {
+        let t = Temp::new();
+        let root = &t.0;
+        let ask = |body: &Value| register(root, body.to_string().as_bytes());
+        let batch = gemini_registration();
+        // Nothing saved yet: refused, and the log names the address to save.
+        assert_eq!(ask(&batch).unwrap_err()["error"], "invalid_redirect_uri");
+        let shown = refused_redirect(root, batch.to_string().as_bytes()).unwrap();
+        assert_eq!(format!("https://{shown}"), GEMINI);
+
+        for bad in [
+            "https://oauth-redirect.googleusercontent.com/r/*",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
+            "https://oauth-redirect.googleusercontent.com/r/some-project",
+            "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-12ab",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-12ab/x",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-12ab?x=1",
+            "https://oauth-redirect.googleusercontent.com.evil.test/r/user_bound_custom-mcp-1",
+            "https://evil.googleusercontent.com/r/user_bound_custom-mcp-12ab",
+            "http://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-12ab",
+            REDIRECT,
+        ] {
+            assert!(allow_gemini(root, bad).is_err(), "{bad}");
+        }
+        allow_gemini(root, GEMINI).unwrap();
+        let client = ask(&batch).unwrap();
+        assert_eq!(client["redirect_uris"], json!([GEMINI]));
+        assert_eq!(client["token_endpoint_auth_method"], "none");
+        assert!(client.get("client_secret").is_none());
+        assert_eq!(
+            ask(&json!({"redirect_uris": [GEMINI]})).unwrap()["client_id"],
+            client["client_id"]
+        );
+
+        // Another person's Gemini, a stranger in the batch, or the batch
+        // without the saved callback.
+        let other = format!("{GEMINI}2");
+        let mut mixed = batch.clone();
+        mixed["redirect_uris"][5] = json!("https://evil.test/cb");
+        for refused in [
+            json!({ "redirect_uris": [other] }),
+            json!({ "redirect_uris": [GEMINI, other] }),
+            json!({ "redirect_uris": [GEMINI, "https://evil.test/cb"] }),
+            json!({ "redirect_uris": batch["redirect_uris"].as_array().unwrap()[1..] }),
+            mixed,
+        ] {
+            assert_eq!(
+                ask(&refused).unwrap_err()["error"],
+                "invalid_redirect_uri",
+                "{refused}"
+            );
+        }
+        // Only Gemini may ask for a secret it will not get.
+        let secret = json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "client_secret_post"});
+        assert_eq!(
+            ask(&secret).unwrap_err()["error"],
+            "invalid_client_metadata"
+        );
+
+        // A client made for a callback no longer saved is refused, forged or not.
+        let config = Config::new(RESOURCE).unwrap();
+        let mut params = authorize_params(client["client_id"].as_str().unwrap());
+        params[2].1 = GEMINI.into();
+        assert_eq!(
+            check_request(&config, root, &params).unwrap().agent,
+            "gemini"
+        );
+        allow_gemini(root, &other).unwrap();
+        assert!(matches!(
+            check_request(&config, root, &params),
+            Err(Refusal::Here(_))
+        ));
+        // Ending the sign-ins keeps the setting.
+        revoke(root).unwrap();
+        assert_eq!(gemini_callback(root), Some(other));
+    }
+
+    #[test]
+    fn gemini_keeps_its_refresh_token_and_its_own_name() {
+        let t = Temp::new();
+        let root = &t.0;
+        let config = Config::new(RESOURCE).unwrap();
+        allow_gemini(root, GEMINI).unwrap();
+        let (_, chatgpt) = sign_in(root);
+        let (client, tokens) = sign_in_at(root, GEMINI);
+        let speaks_as = |tokens: &Value| authenticate(root, tokens["access_token"].as_str()?);
+        assert_eq!(speaks_as(&tokens).as_deref(), Some("gemini"));
+        assert_eq!(speaks_as(&chatgpt).as_deref(), Some("chatgpt"));
+        let refresh = |client: &str| {
+            token(
+                &config,
+                root,
+                &pairs(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                    ("client_id", client),
+                    ("client_secret", ""),
+                ]),
+            )
+        };
+        for _ in 0..3 {
+            let renewed = refresh(&client).unwrap();
+            assert_eq!(renewed["refresh_token"], tokens["refresh_token"]);
+            assert_ne!(renewed["access_token"], tokens["access_token"]);
+            assert_eq!(speaks_as(&renewed).as_deref(), Some("gemini"));
+        }
+        assert_eq!(speaks_as(&tokens), None);
+        // Another agent's client cannot use it.
+        let other = registered_id(&[REDIRECT.to_string()]);
+        assert_eq!(refresh(&other).unwrap_err()["error"], "invalid_grant");
+
+        // The two scopes Google adds are let through for Gemini alone.
+        let mut params = authorize_params(&client);
+        params[2].1 = GEMINI.into();
+        params[6].1 = format!("{SCOPE} openid offline_access");
+        assert!(check_request(&config, root, &params).is_ok());
+        params[6].1 = format!("{SCOPE} admin");
+        assert!(check_request(&config, root, &params).is_err());
+
+        // Replacing the callback leaves the sign-in alive, and says so.
+        assert!(!allow_gemini(root, GEMINI).unwrap());
+        let next = format!("{GEMINI}2");
+        assert!(allow_gemini(root, &next).unwrap());
+        assert!(refresh(&client).is_ok());
+        assert!(status(root).ends_with(&format!("Gemini callback {next}")));
+
+        revoke(root).unwrap();
+        assert!(refresh(&client).is_err());
     }
 }

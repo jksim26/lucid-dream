@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.31.0 (2026-12-31)
+
+- The Gemini app can connect directly as the agent `gemini`, through the same
+  `/oauth/mcp` address as ChatGPT and Muse. Google sends each connection back
+  to an address of its own, so save the redirect URI the app shows with the
+  new `lucid-dream oauth allow <url>`; only that exact one is accepted. Then
+  make the one-time code with `lucid-dream pair gemini --oauth`. See "Gemini
+  app" in the README. ChatGPT and Muse stay signed in.
+- `oauth status` shows the saved Gemini redirect URI.
+- When a client may not register, the log says why, with the host and path of
+  the redirect it asked for.
+
 ## 0.30.0 (2026-12-29)
 
 - Personal memory is kept apart from work. What concerns the user's own life

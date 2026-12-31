@@ -61,13 +61,16 @@ On the machine that holds the memory:
   lucid-dream pair <agent> [--label L] [--minutes N] [--type personal|work] --root <dir>
                                                 print a one-time code the agent exchanges for
                                                 its own token at /pair, so you never copy one
-  lucid-dream pair chatgpt|muse --oauth --root <dir>
+  lucid-dream pair chatgpt|muse|gemini --oauth --root <dir>
                                                 print a one-time code for the sign-in page
-                                                of a direct ChatGPT or Muse connection
+                                                of a direct ChatGPT, Muse or Gemini connection
   lucid-dream view --root <dir> [--end]         print a one-time code to read the memory in a
                                                 browser, at /view on the server's address;
                                                 --end signs every browser out
-  lucid-dream oauth status|revoke --root <dir>  show or end ChatGPT's and Muse's OAuth sign-ins
+  lucid-dream oauth status|revoke --root <dir>  show or end the OAuth sign-ins of ChatGPT, Muse
+                                                and Gemini
+  lucid-dream oauth allow <url> --root <dir>    let Gemini sign in: save the redirect URI its app
+                                                shows; only that exact one is accepted
   lucid-dream brief grok|chatgpt --root <dir> [--host NAME]
                                                 print a block to paste into that agent: its
                                                 address and a fresh pairing code, no token
@@ -92,7 +95,7 @@ On the machine that holds the memory:
                                                 with its id when a message names it, by
                                                 running claude -p --cloud <id> here
   lucid-dream serve ... --chatgpt-oauth https://<host>:<port>/oauth/mcp
-                                                let ChatGPT and Muse sign in on its door
+                                                let ChatGPT, Muse and Gemini sign in on its door
                                                 and use /oauth/mcp; /mcp keeps its bearer
                                                 token.
                                                 On a lone --only door of another agent it
@@ -479,7 +482,8 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
     if args.switches.contains("--oauth") {
         if !oauth::AGENTS.contains(&agent.as_str()) || args.option("--label").is_some() {
             return Err(
-                "--oauth makes a sign-in code for chatgpt or muse only, without --label".into(),
+                "--oauth makes a sign-in code for chatgpt, muse or gemini only, without --label"
+                    .into(),
             );
         }
         let minutes = match args.option("--minutes") {
@@ -493,6 +497,12 @@ fn cmd_pair(raw: Vec<String>) -> Result<(), String> {
              paste it on the lucid-dream sign-in page {agent} opens):"
         );
         println!("{code}");
+        if agent == "gemini" && oauth::gemini_callback(store.root()).is_none() {
+            eprintln!(
+                "Gemini cannot connect yet: first save the redirect URI its app shows with \
+                 `lucid-dream oauth allow <url>`."
+            );
+        }
         return Ok(());
     }
     let label = args
@@ -542,9 +552,19 @@ fn cmd_oauth(raw: Vec<String>) -> Result<(), String> {
         [w] if w == "status" => println!("{}", oauth::status(store.root())),
         [w] if w == "revoke" => {
             oauth::revoke(store.root())?;
-            println!("every ChatGPT OAuth sign-in has ended; /mcp and its tokens are untouched");
+            println!("every OAuth sign-in has ended; /mcp and its tokens are untouched");
         }
-        _ => return Err("usage: lucid-dream oauth status|revoke --root <dir>".into()),
+        [w, url] if w == "allow" => {
+            let still_signed_in = oauth::allow_gemini(store.root(), url)?;
+            println!("Gemini may now sign in at that redirect URI, and at no other");
+            if still_signed_in {
+                println!(
+                    "The Gemini sign-in made at the earlier one still works; `oauth revoke` ends \
+                     it, along with every other agent's"
+                );
+            }
+        }
+        _ => return Err("usage: lucid-dream oauth status|revoke|allow <url> --root <dir>".into()),
     }
     Ok(())
 }

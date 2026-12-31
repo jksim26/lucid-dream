@@ -376,6 +376,7 @@ the plist or in any message the command prints.
 - Claude app on phone, web or desktop: [clients/claude-app](clients/claude-app)
 - Grok: [clients/grok](clients/grok)
 - ChatGPT, through a Site it hosts: [clients/chatgpt](clients/chatgpt)
+- Gemini app, as a custom connector: [below](#gemini-app)
 - Any other agent, including one running a local model: [clients/generic](clients/generic)
 
 The server offers twelve tools:
@@ -397,6 +398,38 @@ The server offers twelve tools:
 Reads refuse absolute paths, `..`, hidden files and symlinks that leave the
 store. Writes only ever add files to `inbox/`, `logs/`,
 `messages/` and `handoffs/`.
+
+### Gemini app
+
+Gemini signs in as the agent `gemini`, on the same `/oauth/mcp` address as a
+[direct ChatGPT connection](clients/chatgpt/DIRECT-OAUTH.md); step 1 there turns
+that address on. Gemini comes back through an address of Google's that ends in an
+id for your own connection, so you save that address first.
+
+1. In the Gemini app, open Connectors > Custom and enter
+   `https://<pc-name>.<tailnet>.ts.net/oauth/mcp`. Enter it exactly: `/mcp`
+   does not work here, since it takes only a bearer token.
+2. The first try says that the Google redirect URL was rejected. Copy the
+   redirect URI it shows and save it on the machine that holds the memory:
+
+   ```bash
+   lucid-dream oauth allow <redirect URI> --root <memory dir>
+   ```
+
+3. Make a sign-in code. It works once, for 10 minutes:
+
+   ```bash
+   lucid-dream pair gemini --oauth --root <memory dir>
+   ```
+
+4. Connect again in the app, leaving the client ID and secret empty. Paste the
+   code on the lucid-dream page that opens.
+
+Only that exact redirect URI is accepted. If you remove the connector and add it
+again, the URI may change; `oauth allow` with the new one replaces the old.
+`lucid-dream oauth status` shows the saved one, and `oauth revoke` ends every
+OAuth sign-in. If a registration is refused, the server's log shows the host and
+path it asked for.
 
 ## Waking an agent
 
