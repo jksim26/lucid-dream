@@ -49,6 +49,7 @@ with these addresses:
 | Claude Code, Codex, anything that can send a header | `https://<domain>/mcp` and its token |
 | Claude app, or any app that takes only an address | `https://<domain>/mcp/<token>`; keep it as secret as the token |
 | ChatGPT, Muse | `https://<domain>/oauth/mcp`; make the sign-in code with `docker compose exec lucid-dream lucid-dream pair chatgpt --oauth` |
+| Gemini | `https://<domain>/oauth/mcp`; first save its redirect URI ([steps](../README.md#gemini-app)), then `docker compose exec lucid-dream lucid-dream pair gemini --oauth` |
 | You, in a browser | `https://<domain>/view`; make the code with `docker compose exec lucid-dream lucid-dream view` |
 
 Everyone is treated as through a door, so no agent can read full session

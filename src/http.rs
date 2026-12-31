@@ -35,7 +35,7 @@ pub struct App {
     /// address for every agent, behind HTTPS. Any issued token is accepted,
     /// and its holder gets what it would get through a door.
     pub public: bool,
-    /// Sign-in for direct ChatGPT and Muse connections: `/oauth/mcp` and the
+    /// Sign-in for direct ChatGPT, Muse and Gemini connections: `/oauth/mcp` and the
     /// OAuth endpoints, on one door only. `/mcp` keeps its bearer token.
     pub oauth: Option<oauth::Config>,
 }
@@ -247,10 +247,17 @@ async fn server_metadata(State(app): State<Arc<App>>) -> Response {
     Json(oauth_config(&app).server_metadata()).into_response()
 }
 
-async fn post_register(body: Bytes) -> Response {
-    match oauth::register(&body) {
+async fn post_register(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let root = app.store.root();
+    match oauth::register(root, &body) {
         Ok(client) => no_store_json(StatusCode::CREATED, client),
-        Err(error) => no_store_json(StatusCode::BAD_REQUEST, error),
+        Err(error) => {
+            let mut note = format!("step=register error={}", log_word(&error["error"]));
+            if let Some(refused) = oauth::refused_redirect(root, &body) {
+                note.push_str(&format!(" redirect={}", plain(&refused, 200)));
+            }
+            noted(no_store_json(StatusCode::BAD_REQUEST, error), note)
+        }
     }
 }
 
@@ -396,6 +403,23 @@ fn html(status: StatusCode, page: String) -> Response {
         .into_response()
 }
 
+/// The sign-in page for `agent`. A browser holds every redirect after the form
+/// to `form-action`, and Google's relay sends it on to further addresses that
+/// Google does not list, so Gemini's page allows any over HTTPS.
+fn sign_in_page(params: &[(String, String)], agent: &str, problem: Option<&str>) -> Response {
+    let mut page = html(StatusCode::OK, oauth::login_page(params, agent, problem));
+    if agent == "gemini" {
+        page.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; \
+                 frame-ancestors 'none'",
+            ),
+        );
+    }
+    page
+}
+
 fn redirect(to: String) -> Response {
     (
         StatusCode::FOUND,
@@ -410,7 +434,7 @@ fn redirect(to: String) -> Response {
 /// The sign-in page, or why there is none.
 fn authorize(app: &App, params: &[(String, String)]) -> Result<oauth::Request, Box<Response>> {
     let config = oauth_config(app);
-    oauth::check_request(config, params).map_err(|refused| {
+    oauth::check_request(config, app.store.root(), params).map_err(|refused| {
         Box::new(match refused {
             oauth::Refusal::There(error, request) => {
                 redirect(oauth::back(config, &request, &[("error", &error)]))
@@ -424,10 +448,7 @@ async fn get_authorize(State(app): State<Arc<App>>, RawQuery(query): RawQuery) -
     let params = form(query.unwrap_or_default().as_bytes());
     // Checking a client may fetch its metadata document from chatgpt.com.
     tokio::task::block_in_place(|| match authorize(&app, &params) {
-        Ok(request) => html(
-            StatusCode::OK,
-            oauth::login_page(&params, request.agent, None),
-        ),
+        Ok(request) => sign_in_page(&params, request.agent, None),
         Err(response) => *response,
     })
 }
@@ -449,10 +470,7 @@ async fn post_authorize(State(app): State<Arc<App>>, body: Bytes) -> Response {
                 "That code is wrong, used or expired. Make a new one with \
                  `lucid-dream pair {agent} --oauth`."
             );
-            return html(
-                StatusCode::OK,
-                oauth::login_page(&params, agent, Some(&problem)),
-            );
+            return sign_in_page(&params, agent, Some(&problem));
         }
         match oauth::grant_code(app.store.root(), &request) {
             Ok(code) => {
@@ -1117,7 +1135,137 @@ mod tests {
     }
 
     #[test]
-    fn upstream_tools_reach_chatgpt_but_not_muse_on_the_same_oauth_door() {
+    fn gemini_signs_in_with_its_own_code_and_speaks_as_gemini() {
+        use crate::oauth::tests::{
+            authorize_params, gemini_registration, GEMINI, REDIRECT, RESOURCE, VERIFIER,
+        };
+        use serde_json::json;
+        let t = Temp::new();
+        Tokens::add(&tokens::path(&t.0), "claude", DEFAULT_LABEL).unwrap();
+        let mut a = app(&t, true, Some(("claude", DEFAULT_LABEL)));
+        a.oauth = Some(oauth::Config::new(RESOURCE).unwrap());
+        let r = router(a);
+        let json_of = |g: &Got| serde_json::from_str::<Value>(&g.body).unwrap();
+        let form_type = [("content-type", "application/x-www-form-urlencoded")];
+        let encode = |fields: &[(String, String)]| {
+            url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(fields)
+                .finish()
+        };
+        let register = |body: Value| {
+            let kind = [("content-type", "application/json")];
+            call(&r, "POST", "/oauth/register", &kind, body.to_string())
+        };
+        assert_eq!(
+            register(gemini_registration()).status,
+            StatusCode::BAD_REQUEST
+        );
+        oauth::allow_gemini(&t.0, GEMINI).unwrap();
+        let reg = register(gemini_registration());
+        assert_eq!(reg.status, StatusCode::CREATED);
+        let client = json_of(&reg)["client_id"].as_str().unwrap().to_string();
+
+        let mut params = authorize_params(&client);
+        params[2].1 = GEMINI.into();
+        // Gemini's state is long, and comes back whole.
+        params[5].1 = "s".repeat(4096);
+        let path = format!("/oauth/authorize?{}", encode(&params));
+        let page = call(&r, "GET", &path, &[], "".into());
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("lucid-dream pair gemini --oauth"));
+        let policy = |g: &Got| {
+            let value = &g.headers[header::CONTENT_SECURITY_POLICY];
+            value.to_str().unwrap().to_string()
+        };
+        assert!(policy(&page).contains("form-action 'self' https:;"));
+
+        let post = |params: &[(String, String)], code: &str| {
+            let mut fields = params.to_vec();
+            fields.push(("login_code".into(), code.into()));
+            call(&r, "POST", "/oauth/authorize", &form_type, encode(&fields))
+        };
+        let code_for =
+            |agent: &str| crate::pair::create(&t.0, agent, crate::pair::LOGIN_LABEL, 10).unwrap();
+        // No other agent's code signs Gemini in, nor Gemini's another agent.
+        for other in ["chatgpt", "muse"] {
+            assert_eq!(post(&params, &code_for(other)).status, StatusCode::OK);
+        }
+        let code = code_for("gemini");
+        let chatgpt = json_of(&register(json!({"redirect_uris": [REDIRECT]})));
+        let as_chatgpt = authorize_params(chatgpt["client_id"].as_str().unwrap());
+        let wrong = post(&as_chatgpt, &code);
+        assert_eq!(wrong.status, StatusCode::OK);
+        assert!(!policy(&wrong).contains("https:;"));
+
+        let back = post(&params, &code);
+        assert_eq!(back.status, StatusCode::FOUND);
+        let location = url::Url::parse(back.headers[header::LOCATION].to_str().unwrap()).unwrap();
+        assert!(location.as_str().starts_with(&format!("{GEMINI}?")));
+        let got: std::collections::HashMap<_, _> = location.query_pairs().into_owned().collect();
+        assert_eq!(got["state"], params[5].1);
+        let issued = call(
+            &r,
+            "POST",
+            "/oauth/token",
+            &form_type,
+            encode(&crate::oauth::tests::pairs(&[
+                ("grant_type", "authorization_code"),
+                ("code", &got["code"]),
+                ("code_verifier", VERIFIER),
+                ("redirect_uri", GEMINI),
+                ("client_id", &client),
+            ])),
+        );
+        assert_eq!(issued.status, StatusCode::OK);
+        let access = json_of(&issued)["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auth = format!("Bearer {access}");
+        let headers = [("authorization", auth.as_str())];
+        let send = rpc_body(
+            "tools/call",
+            json!({"name": "send", "arguments": {"to": "claude", "text": "hello"}}),
+        );
+        let sent = call(&r, "POST", "/oauth/mcp", &headers, send.clone());
+        assert_eq!(json_of(&sent)["result"]["isError"], false, "{}", sent.body);
+        // The sign-in opens /oauth/mcp only, never the door's own /mcp.
+        let door = call(&r, "POST", "/mcp", &headers, send);
+        assert_eq!(door.status, StatusCode::UNAUTHORIZED);
+        let inbox = mcp::handle(
+            &app(&t, true, None).store,
+            "claude",
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"messages","arguments":{"peek":true}}}),
+        )
+        .unwrap();
+        assert!(inbox.to_string().contains("from: gemini"), "{inbox}");
+    }
+
+    #[test]
+    fn a_refused_registration_is_logged_without_its_query() {
+        use serde_json::json;
+        let t = Temp::new();
+        let a = Arc::new(app(&t, true, Some(("claude", "phone"))));
+        let note = |body: Value| {
+            let refused = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(post_register(State(a.clone()), body.to_string().into()));
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            refused.extensions().get::<LogNote>().unwrap().0.clone()
+        };
+        assert_eq!(
+            note(json!({"redirect_uris": ["https://u:pw@else.test/cb?code=secret#frag"]})),
+            "step=register error=invalid_redirect_uri redirect=else.test/cb"
+        );
+        assert_eq!(
+            note(json!({"client_name": "x"})),
+            "step=register error=invalid_redirect_uri"
+        );
+    }
+
+    #[test]
+    fn upstream_tools_reach_chatgpt_but_not_muse_or_gemini_on_the_same_oauth_door() {
         use crate::oauth::tests::{sign_in, sign_in_at, RESOURCE};
         use crate::upstream::tests::{configure, serve, todo_list};
         use serde_json::json;
@@ -1135,11 +1283,14 @@ mod tests {
         };
         let add = json!({"name": "add_item", "arguments": {"title": "milk"}});
 
-        let (_, muse) = sign_in_at(&t.0, oauth::MUSE_CALLBACK);
-        let list = ask(&muse, "tools/list", json!({}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
-        let refused = ask(&muse, "tools/call", add.clone());
-        assert_eq!(refused["error"]["message"], "unknown tool: add_item");
+        oauth::allow_gemini(&t.0, oauth::tests::GEMINI).unwrap();
+        for callback in [oauth::MUSE_CALLBACK, oauth::tests::GEMINI] {
+            let (_, other) = sign_in_at(&t.0, callback);
+            let list = ask(&other, "tools/list", json!({}));
+            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+            let refused = ask(&other, "tools/call", add.clone());
+            assert_eq!(refused["error"]["message"], "unknown tool: add_item");
+        }
         assert!(seen.lock().unwrap().is_empty());
 
         let (_, chatgpt) = sign_in(&t.0);
