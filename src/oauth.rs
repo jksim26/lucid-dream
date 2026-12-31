@@ -70,6 +70,8 @@ const GEMINI_KEY: &str = "gemini_callback";
 
 const CODE_SECS: i64 = 5 * 60;
 const ACCESS_SECS: i64 = 60 * 60;
+/// How long a replaced Gemini access token still works.
+const OVERLAP_SECS: i64 = 60;
 const REFRESH_SECS: i64 = 60 * 24 * 60 * 60;
 const MAX_GRANTS: usize = 8;
 /// The only host ChatGPT's client documents and callbacks live on.
@@ -320,10 +322,10 @@ pub fn agent_for_redirect(uri: &str) -> Option<&'static str> {
 }
 
 /// A callback a client may be sent back to. Anyone's Gemini has a callback on
-/// Google's relay, so only the one the owner saved is allowed.
-fn allowed_redirect(root: &Path, uri: &str) -> bool {
+/// Google's relay, so only `saved`, the owner's `gemini_callback`, is allowed.
+fn allowed_redirect(saved: Option<&str>, uri: &str) -> bool {
     match agent_for_redirect(uri) {
-        Some("gemini") => gemini_callback(root).as_deref() == Some(uri),
+        Some("gemini") => saved == Some(uri),
         agent => agent.is_some(),
     }
 }
@@ -360,16 +362,16 @@ pub fn allow_gemini(root: &Path, uri: &str) -> Result<bool, String> {
 
 /// Whether `redirects` is what Gemini registers for the saved callback: that
 /// one, beside nothing but the same id at Google's other relay addresses.
-fn gemini_batch(root: &Path, redirects: &[String]) -> Option<String> {
-    let saved = gemini_callback(root)?;
-    let id = gemini_id(&saved)?;
-    (redirects.contains(&saved)
+fn gemini_batch(saved: Option<&str>, redirects: &[String]) -> Option<String> {
+    let saved = saved?;
+    let id = gemini_id(saved)?;
+    (redirects.iter().any(|u| u == saved)
         && redirects.iter().all(|u| {
             GEMINI_RELAYS
                 .iter()
                 .any(|relay| u.strip_prefix(relay) == Some(id))
         }))
-    .then_some(saved)
+    .then(|| saved.to_string())
 }
 
 fn chatgpt_redirect(uri: &str) -> bool {
@@ -500,9 +502,10 @@ fn registered_redirects(root: &Path, client_id: &str) -> Option<Vec<String>> {
         .split(' ')
         .map(str::to_string)
         .collect();
+    let saved = gemini_callback(root);
     redirects
         .iter()
-        .all(|u| allowed_redirect(root, u))
+        .all(|u| allowed_redirect(saved.as_deref(), u))
         .then_some(redirects)
 }
 
@@ -534,7 +537,8 @@ fn asked_redirects(asked: &Value) -> Vec<String> {
 pub fn refused_redirect(root: &Path, body: &[u8]) -> Option<String> {
     let asked: Value = serde_json::from_slice(body).ok()?;
     let mut refused = asked_redirects(&asked);
-    refused.retain(|u| !allowed_redirect(root, u));
+    let saved = gemini_callback(root);
+    refused.retain(|u| !allowed_redirect(saved.as_deref(), u));
     let first = refused.iter().find(|u| gemini_id(u).is_some());
     let parsed = url::Url::parse(first.or(refused.first())?).ok()?;
     Some(format!("{}{}", parsed.host_str()?, parsed.path()))
@@ -548,10 +552,15 @@ pub fn register(root: &Path, body: &[u8]) -> Result<Value, Value> {
     // Gemini asks for six callbacks and a secret. It gets a client with the
     // one saved callback and no secret, as RFC 7591 lets a server answer;
     // PKCE is the proof, as for every client here.
-    let gemini = gemini_batch(root, &asked_for);
+    let saved = gemini_callback(root);
+    let gemini = gemini_batch(saved.as_deref(), &asked_for);
     let is_gemini = gemini.is_some();
     let redirects = gemini.map_or(asked_for, |saved| vec![saved]);
-    if redirects.is_empty() || !redirects.iter().all(|u| allowed_redirect(root, u)) {
+    if redirects.is_empty()
+        || !redirects
+            .iter()
+            .all(|u| allowed_redirect(saved.as_deref(), u))
+    {
         return Err(oauth_error(
             "invalid_redirect_uri",
             "only ChatGPT's and Muse's own callbacks, and the saved Gemini one, may register here",
@@ -863,8 +872,14 @@ pub fn token(config: &Config, root: &Path, form: &[(String, String)]) -> Result<
                 let agent = grant_agent(&grants[at]).to_string();
                 let (mut stored, mut reply) = new_grant(&owner, &agent);
                 // Google asks that Gemini's refresh token never change, only
-                // last longer: it goes on sending the first one.
+                // last longer: it goes on sending the first one. Two refreshes
+                // may then overlap, so the access token before this one works
+                // a little longer, whichever answer Gemini keeps.
                 if agent == "gemini" {
+                    let old = &grants[at];
+                    let ends = old["access_expires"].as_i64().unwrap_or(0);
+                    stored["last_access"] = old["access"].clone();
+                    stored["last_access_expires"] = json!(ends.min(unix_now() + OVERLAP_SECS));
                     stored["refresh"] = json!(hash);
                     reply["refresh_token"] = json!(get("refresh_token"));
                 }
@@ -893,8 +908,15 @@ pub fn authenticate(root: &Path, access: &str) -> Option<String> {
         .into_iter()
         .flatten()
         .find(|g| {
-            same(g["access"].as_str().unwrap_or(""), &hash)
-                && g["access_expires"].as_i64().is_some_and(|t| t > now)
+            [
+                ("access", "access_expires"),
+                ("last_access", "last_access_expires"),
+            ]
+            .iter()
+            .any(|(token, expires)| {
+                same(g[*token].as_str().unwrap_or(""), &hash)
+                    && g[*expires].as_i64().is_some_and(|t| t > now)
+            })
         })
         .map(|g| grant_agent(g).to_string())
 }
@@ -1045,9 +1067,9 @@ pub mod tests {
     fn only_chatgpt_callbacks_and_documents_are_accepted() {
         let t = Temp::new();
         let root = &t.0;
-        assert!(allowed_redirect(root, REDIRECT));
+        assert!(allowed_redirect(None, REDIRECT));
         assert!(allowed_redirect(
-            root,
+            None,
             "https://chatgpt.com/connector/oauth/abc123"
         ));
         for bad in [
@@ -1060,7 +1082,7 @@ pub mod tests {
             "https://chatgpt.com/connector/oauth/a/b",
             "https://chatgpt.com/elsewhere",
         ] {
-            assert!(!allowed_redirect(root, bad), "{bad}");
+            assert!(!allowed_redirect(None, bad), "{bad}");
         }
         assert!(metadata_document_id(
             "https://chatgpt.com/oauth/client.json"
@@ -1447,6 +1469,21 @@ pub mod tests {
                 ]),
             )
         };
+        // Two overlapping refreshes: both answers work, for a short while.
+        let first = refresh(&client).unwrap();
+        let second = refresh(&client).unwrap();
+        assert_eq!(speaks_as(&first).as_deref(), Some("gemini"));
+        assert_eq!(speaks_as(&second).as_deref(), Some("gemini"));
+        let mut state = load(root);
+        for grant in state["grants"].as_array_mut().unwrap() {
+            if grant["agent"] == "gemini" {
+                let left = grant["last_access_expires"].as_i64().unwrap() - unix_now();
+                assert!((1..=OVERLAP_SECS).contains(&left), "{left}");
+                grant["last_access_expires"] = json!(unix_now());
+            }
+        }
+        save(root, &state).unwrap();
+        assert_eq!(speaks_as(&first), None);
         for _ in 0..3 {
             let renewed = refresh(&client).unwrap();
             assert_eq!(renewed["refresh_token"], tokens["refresh_token"]);
