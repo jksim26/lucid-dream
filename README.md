@@ -668,8 +668,8 @@ back to the session that asked.
 
 A reply is never handed to another session just because that one is listening.
 If the message it answers carried no `from_session`, or the session that sent
-it has gone (even if its number now belongs to a new one), the reply is pushed
-to no session and the sender is told why. It stays unread for the agent:
+it has gone, the reply is pushed to no session and the sender is told why. It
+stays unread for the agent:
 `messages` without `session` returns it, and a session that names itself is
 told that such replies wait. If the session that asked comes back, it gets it.
 An agent woken by a webhook is still rung for such a reply, unless it has
@@ -683,8 +683,14 @@ A script started by a webhook can ask who gets each unread message, as JSON:
 A message reaches a listening session within a second. A session counts as listening while its
 waiting hook or channel helper has checked in within the last 90 seconds. A
 session that ends leaves the list at once; one that just goes quiet shows as
-"not listening" with when it was last seen, and drops off after three days. Its
-number then goes to the next new session.
+"not listening" with when it was last seen, and drops off after three days.
+
+A number belongs to one session for good. A new session gets the next number, a
+session that comes back has the one it had, and sending to the number of a
+session that has ended is refused, with the reason. The numbers given out are
+kept in `.lucid/session-numbers`; do not delete it. In a store from before
+0.32.0, when numbers were given out again, sessions then open keep theirs and
+new ones start at 100.
 
 Each Claude Code session is told its number at start and asked to keep it at
 the front of its title, so in the app you see `#1 Agent memory repo`. The text

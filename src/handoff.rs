@@ -40,7 +40,8 @@ pub struct Claim {
     n: u32,
     pub by: String,
     session: Option<String>,
-    /// Which session held that number then: numbers are given out again.
+    /// Which session held that number then: before 0.32.0 numbers were given
+    /// out again.
     key: Option<String>,
     at: i64,
 }
@@ -588,7 +589,7 @@ mod tests {
         assert!(why(claim(&s, &id, &two, &now)).contains("claude (session 1)"));
         let unnamed = Actor::new("claude", None);
         assert!(why(done(&s, &id, &unnamed, "x", &now)).contains("from_session"));
-        // Its number passes to a new session, which does not get the claim.
+        // It ends, and a new session does not get the claim.
         s.check_out("claude", "one").unwrap();
         session("three");
         assert!(why(done(&s, &id, &one, "x", &now)).contains("claimed by claude"));

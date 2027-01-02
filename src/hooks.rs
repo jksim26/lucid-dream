@@ -146,8 +146,8 @@ fn start_text(reply: &str, number: Option<&str>, messages: Option<&str>, budget:
              by that number. Set this session's own title to \"#{number} \" followed by its topic \
              (\"#{number} Login bug\") once the topic is clear, with the tool that sets a \
              session's title: if it is one you must load first, load it; if you have none, \
-             skip this. A title that starts with another number is out of date (a session gets \
-             a new number when it comes back after ending): replace that number with this one. \
+             skip this. A title that starts with another number is out of date: replace that \
+             number with this one. \
              Tell the user the number if they ask which session this is.\n\nTo message another \
              Claude session, use your app's own session messaging first (`ListAgents`, then \
              `SendMessage`) if you have it. Use the lucid-dream `send` tool only when that \

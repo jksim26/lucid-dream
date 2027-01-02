@@ -1125,7 +1125,7 @@ pub struct Message {
     /// The sender's own session, so a reply can come back to it.
     pub from_session: Option<String>,
     /// Which session held that number when the message was sent (see
-    /// `Around::key`): numbers are given to new sessions, keys are not.
+    /// `Around::key`): before 0.32.0 a number could pass to another session.
     pub from_key: Option<String>,
     pub text: String,
 }
@@ -1166,6 +1166,8 @@ struct Around {
     presence: Presence,
     /// The same for as long as this is the same session, whatever its number.
     key: String,
+    /// When it got its number: an older message to that number is not its.
+    since: i64,
     /// It has listened for messages, whether or not it does right now.
     listens: bool,
 }
@@ -1263,9 +1265,41 @@ pub struct Presence {
 
 /// A session counts as listening if it checked in this recently.
 pub const LISTENING_SECS: i64 = 90;
-/// A session unseen for this long counts as ended: it leaves the list and
-/// its number is free again.
+/// A session unseen for this long counts as ended: it leaves the list. Its
+/// number stays its own.
 const PRESENCE_KEPT_SECS: i64 = 3 * 24 * 3600;
+/// Before 0.32.0 a number was given out again once its session had ended. In
+/// a store from then, new sessions are numbered from above this, so that an
+/// old number still written down somewhere never means one of them.
+const REUSED_UP_TO: u64 = 99;
+
+/// A session number and the one session it belongs to, for good: a line
+/// `<number> <key> <unix time given>` of `.lucid/session-numbers`.
+struct Given {
+    number: u64,
+    key: String,
+    since: i64,
+}
+
+impl Given {
+    fn parse(line: &str) -> Option<Given> {
+        let mut parts = line.split(' ');
+        Some(Given {
+            number: parts.next()?.parse().ok()?,
+            key: parts.next()?.to_string(),
+            since: parts.next()?.parse().ok()?,
+        })
+    }
+
+    fn line(&self) -> String {
+        format!("{} {} {}\n", self.number, self.key, self.since)
+    }
+}
+
+/// What tells one session from another: its agent and its presence file.
+fn session_key_of(agent: &str, file: &str) -> String {
+    sha256_hex(format!("{agent}/{file}").as_bytes())[..16].to_string()
+}
 
 fn parse_message(path: String, body: &str) -> Option<Message> {
     let (head, text) = body.strip_prefix("---\n")?.split_once("\n---\n")?;
@@ -1351,15 +1385,17 @@ impl Store {
     }
 
     /// The sessions a stored message is for: none means all of them, and
-    /// `UNASSIGNED` that it is a reply whose session is not around. Judged
-    /// again at each reading for a session the server chose, because that
-    /// session may have ended and its number gone to another.
+    /// `UNASSIGNED` that it is a reply whose session is not around, or was
+    /// sent to a number before its present holder got it. Judged again at each
+    /// reading, because a session the server chose may have ended.
     fn wanted(&self, m: &Message, around: &[Around]) -> Vec<String> {
         let named: Vec<String> = match &m.session {
             Some(session) => session.split(',').map(str::to_string).collect(),
             None => return Vec::new(),
         };
-        let is_around = |n: &String| around.iter().any(|a| a.presence.session == *n);
+        let sent = Utc::parse_compact(&m.at.replace(['-', ':'], "")).unwrap_or(i64::MAX);
+        let holder = |n: &String| around.iter().find(|a| a.presence.session == *n);
+        let is_around = |n: &String| holder(n).is_some_and(|a| a.since <= sent);
         match self.reply(&m.to, m.re.as_deref()) {
             // Also when the sender named the number it was asked from, as a
             // process of an older version stores it.
@@ -1371,7 +1407,14 @@ impl Store {
             }
             // A picked session that has ended: the message is anyone's.
             Reply::New if m.picked && !named.iter().any(is_around) => Vec::new(),
-            _ => named,
+            _ => {
+                let mut theirs = named;
+                theirs.retain(|n| holder(n).is_none() || is_around(n));
+                if theirs.is_empty() {
+                    theirs.push(UNASSIGNED.into());
+                }
+                theirs
+            }
         }
     }
 
@@ -1492,7 +1535,12 @@ impl Store {
         let mut held = None;
         let (sessions, picked) = match audience {
             Audience::Every => (Vec::new(), false),
-            Audience::Sessions(sessions) => (sessions, false),
+            Audience::Sessions(sessions) => {
+                for session in &sessions {
+                    self.reachable(to, session, at)?;
+                }
+                (sessions, false)
+            }
             // A message to every agent goes to every session of each.
             Audience::Pick if to == EVERYONE => (Vec::new(), false),
             Audience::Pick => match reply {
@@ -1545,6 +1593,30 @@ impl Store {
             held,
             repeated: false,
         })
+    }
+
+    /// Refuses a session number that no session of `to` can be reached by, so
+    /// that the sender learns it instead of the message waiting for nobody.
+    fn reachable(&self, to: &str, session: &str, now: i64) -> Result<(), StoreError> {
+        let around = self.everyone_around(now);
+        let why = match around.iter().find(|a| a.presence.session == session) {
+            Some(a) if to == EVERYONE || a.presence.agent == to => return Ok(()),
+            // An agent that announces no sessions may run inside another's.
+            Some(_) if !around.iter().any(|a| a.presence.agent == to) => return Ok(()),
+            Some(a) => format!("session {session} is {}'s, not {to}'s", a.presence.agent),
+            None => match session.parse::<u64>() {
+                Ok(n) if self.numbers(now)?.iter().any(|g| g.number == n) => format!(
+                    "session {session} has ended or was last seen over 3 days ago. If it comes \
+                     back it has the same number, and no other session gets it"
+                ),
+                Ok(_) => format!("no session around has the number {session}"),
+                Err(_) => format!("{session:?} is not a session number"),
+            },
+        };
+        Err(StoreError::Invalid(format!(
+            "not sent: {why}. Look in `who` for the session that has this work now and send to \
+             its number, or leave out `session` to let any session of {to} read it"
+        )))
     }
 
     /// The message this send repeats, if the same sender sent the same text
@@ -1792,14 +1864,99 @@ impl Store {
 /// Presence: sessions announce themselves so other agents can see who is
 /// around and address one of them. Kept in `.lucid/presence/`, outside git.
 impl Store {
-    /// Records that a session is around and returns its number, which is how
-    /// it is addressed. A session keeps its number while it keeps checking
-    /// in; a new one takes the lowest number no recent session holds, across
-    /// all agents, so the numbers stay small and each means one session.
-    pub fn check_in(&self, presence: &Presence) -> Result<String, StoreError> {
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    /// Every number given out, and to which session. A store from before
+    /// 0.32.0 has no list yet: then each session around has the number it goes
+    /// by, since its presence file was made.
+    fn numbers(&self, now: i64) -> io::Result<Vec<Given>> {
+        match fs::read_to_string(self.numbers_file()) {
+            Ok(text) => return Ok(text.lines().filter_map(Given::parse).collect()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Err(_) => {}
+        }
+        let mut old = Vec::new();
+        let root = self.root.join(".lucid").join("presence");
+        for agent_dir in fs::read_dir(root).into_iter().flatten().flatten() {
+            let agent = agent_dir.file_name().to_string_lossy().into_owned();
+            for file in fs::read_dir(agent_dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let entry = fs::read_to_string(file.path())
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .unwrap_or_default();
+                let made = file.metadata().and_then(|m| m.created()).ok();
+                let since = made
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(now, |d| d.as_secs() as i64);
+                let key = session_key_of(&agent, &file.file_name().to_string_lossy());
+                let at = entry["at"].as_i64().unwrap_or(0);
+                old.push((at, entry["number"].as_u64().unwrap_or(0), key, since));
+            }
+        }
+        if old.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Of two with one number, it is the one seen last that goes by it.
+        old.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let mut given = vec![Given {
+            number: REUSED_UP_TO,
+            key: "-".into(),
+            since: 0,
+        }];
+        for (at, number, key, since) in old {
+            let taken = given.iter().any(|g| g.number == number && g.key != "-");
+            if number > 0 && !taken && now - at <= PRESENCE_KEPT_SECS {
+                given.push(Given { number, key, since });
+            }
+        }
+        Ok(given)
+    }
 
+    fn numbers_file(&self) -> PathBuf {
+        self.root.join(".lucid").join("session-numbers")
+    }
+
+    /// The number of the session with this key: the one it has had before, or
+    /// the next that no session ever had. One process at a time, as each door
+    /// is a process of its own.
+    fn number_for(&self, key: &str, now: i64) -> Result<u64, StoreError> {
+        let path = self.numbers_file();
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut given = self.numbers(now)?;
+        let known = given.iter().find(|g| g.key == key).map(|g| g.number);
+        let number = known.unwrap_or_else(|| given.iter().map(|g| g.number).max().unwrap_or(0) + 1);
+        if known.is_some() && path.exists() {
+            return Ok(number);
+        }
+        if known.is_none() {
+            given.push(Given {
+                number,
+                key: key.to_string(),
+                since: now,
+            });
+        }
+        // Written whole and renamed into place, so a reader never sees half,
+        // and on disk first: a list lost in a power cut would start again.
+        let tmp = path.with_extension("tmp");
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(given.iter().map(Given::line).collect::<String>().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        Ok(number)
+    }
+
+    /// Records that a session is around and returns its number, which is how
+    /// it is addressed. A number is given to one session, across all agents,
+    /// and never to another: a session that comes back has the one it had.
+    pub fn check_in(&self, presence: &Presence) -> Result<String, StoreError> {
         check_name("agent", &presence.agent)?;
         let (id, device) = (label(&presence.id), label(&presence.device));
         // Without an id, a session is told apart by its folder and device.
@@ -1808,40 +1965,18 @@ impl Store {
         } else {
             format!("id-{id}.json")
         };
-        let root = self.root.join(".lucid").join("presence");
-        let dir = root.join(&presence.agent);
+        let dir = self
+            .root
+            .join(".lucid")
+            .join("presence")
+            .join(&presence.agent);
         fs::create_dir_all(&dir)?;
+        let number = self.number_for(&session_key_of(&presence.agent, &file), presence.at)?;
         let mine = dir.join(file);
-
-        let read = |path: &Path| {
-            fs::read_to_string(path)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        };
-        let before = read(&mine).unwrap_or_default();
-        let mut taken = Vec::new();
-        for agent_dir in fs::read_dir(&root)?.flatten() {
-            for other in fs::read_dir(agent_dir.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                if other.path() == mine {
-                    continue;
-                }
-                let Some(entry) = read(&other.path()) else {
-                    continue;
-                };
-                if presence.at - entry["at"].as_i64().unwrap_or(0) <= PRESENCE_KEPT_SECS {
-                    taken.extend(entry["number"].as_u64());
-                }
-            }
-        }
-        let number = before["number"]
-            .as_u64()
-            .filter(|n| *n > 0 && !taken.contains(n))
-            .or_else(|| (1..).find(|n| !taken.contains(n)))
-            .unwrap_or(1);
+        let before = fs::read_to_string(&mine)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .unwrap_or_default();
         // What the session is about, for whoever reads the list. A check-in
         // that has no title (the channel helper's) keeps the one given before.
         let title = match field(&presence.title) {
@@ -1909,6 +2044,9 @@ impl Store {
 
     fn everyone_around(&self, now: i64) -> Vec<Around> {
         let mut found = Vec::new();
+        let given = self.numbers(now).unwrap_or_default();
+        let given: std::collections::HashMap<&str, &Given> =
+            given.iter().map(|g| (g.key.as_str(), g)).collect();
         let root = self.root.join(".lucid").join("presence");
         for agent_dir in fs::read_dir(root).into_iter().flatten().flatten() {
             let agent = agent_dir.file_name().to_string_lossy().into_owned();
@@ -1929,12 +2067,17 @@ impl Store {
                     continue;
                 }
                 let name = file.file_name().to_string_lossy().into_owned();
-                let key = sha256_hex(format!("{agent}/{name}").as_bytes())[..16].to_string();
+                let key = session_key_of(&agent, &name);
+                // One that an older version checked in gets its own number
+                // when it next checks in here.
+                let Some(own) = given.get(key.as_str()) else {
+                    continue;
+                };
                 let presence = Presence {
                     agent: agent.clone(),
                     // Only a cloud session's id is kept; others need none here.
                     id: text("cloud"),
-                    session: entry["number"].as_u64().unwrap_or(0).to_string(),
+                    session: own.number.to_string(),
                     title: text("title"),
                     device: text("device"),
                     project: text("project"),
@@ -1945,6 +2088,7 @@ impl Store {
                 found.push(Around {
                     presence,
                     key,
+                    since: own.since,
                     listens: entry["live"] == true,
                 });
             }
@@ -1971,6 +2115,9 @@ mod message_tests {
             s.send_for("claude", Some("17"), to, audience, text, re, &at(secs))
                 .unwrap()
         };
+        for n in 1..=8 {
+            around(&s, "messenger", &format!("m{n}"), false);
+        }
         let first = send("messenger", Audience::Every, "Deploy 0.26.0.", None, 0);
         assert!(!first.repeated);
         let again = send("messenger", Audience::Every, "Deploy 0.26.0.", None, 90);
@@ -2086,11 +2233,14 @@ mod message_tests {
     fn a_message_for_one_session_reaches_only_that_session() {
         let t = Temp::new();
         let s = t.store();
-        let now = Utc::from_unix(1_700_000_000);
+        around(&s, "claude", "trade", false);
+        around(&s, "claude", "dev", false);
+        let start = crate::util::unix_now();
+        let now = Utc::from_unix(start);
         s.send_to(
             "grok",
             "claude",
-            Some("Trade"),
+            Some("#1"),
             "Check the stop loss.",
             None,
             &now,
@@ -2101,7 +2251,7 @@ mod message_tests {
             "claude",
             "For any Claude.",
             None,
-            &Utc::from_unix(1_700_000_010),
+            &Utc::from_unix(start + 10),
         )
         .unwrap();
 
@@ -2113,19 +2263,18 @@ mod message_tests {
                 .collect()
         };
         assert_eq!(
-            texts(Some("trade"), false),
+            texts(Some("1"), false),
             ["Check the stop loss.", "For any Claude."]
         );
-        assert_eq!(texts(Some("dev"), false), ["For any Claude."]);
+        assert_eq!(texts(Some("2"), false), ["For any Claude."]);
         assert_eq!(texts(None, false), ["For any Claude."]);
         // Asking for everything, without a session name, shows targeted ones too.
         assert_eq!(texts(None, true).len(), 2);
         assert_eq!(
-            s.messages_for("claude", Some("trade"), false, false)
-                .unwrap()[0]
+            s.messages_for("claude", Some("1"), false, false).unwrap()[0]
                 .session
                 .as_deref(),
-            Some("trade")
+            Some("1")
         );
     }
 
@@ -2358,7 +2507,7 @@ mod message_tests {
     }
 
     #[test]
-    fn a_reply_never_goes_to_the_next_holder_of_the_askers_number() {
+    fn a_reply_never_goes_to_a_session_that_came_after_the_asker() {
         let t = Temp::new();
         let s = t.store();
         assert_eq!(around(&s, "claude", "asker", true), "1");
@@ -2366,8 +2515,8 @@ mod message_tests {
         // Sent while the asker is around, but not read before it ends.
         assert_eq!(answer(&s, None, "early", &asked).sessions, ["1"]);
         s.check_out("claude", "asker").unwrap();
-        assert_eq!(around(&s, "claude", "next", true), "1");
-        assert!(unread(&s, Some("1")).is_empty());
+        assert_eq!(around(&s, "claude", "next", true), "2");
+        assert!(unread(&s, Some("2")).is_empty());
         // Sent afterwards, whether or not it names the number.
         for (session, text) in [(None, "late"), (Some("1"), "late, named")] {
             let late = answer(&s, session, text, &asked);
@@ -2377,15 +2526,15 @@ mod message_tests {
         // A retry of the early one is told how things are now.
         let again = answer(&s, None, "early", &asked);
         assert!(again.repeated && matches!(again.held, Some(Held::Gone(n)) if n == "1"));
-        assert!(unread(&s, Some("1")).is_empty());
+        assert!(unread(&s, Some("2")).is_empty());
         assert_eq!(reaches(&s), [Reach::Unassigned; 3]);
-        // The asker returns, under another number, and finds all three.
-        assert_eq!(around(&s, "claude", "asker", false), "2");
-        let found = s.messages_for("claude", Some("2"), false, false).unwrap();
+        // The asker returns, under its own number, and finds all three.
+        assert_eq!(around(&s, "claude", "asker", false), "1");
+        let found = s.messages_for("claude", Some("1"), false, false).unwrap();
         assert_eq!(found.len(), 3);
-        assert!(found.iter().all(|m| m.session.as_deref() == Some("2")));
-        assert_eq!(answer(&s, None, "late", &asked).sessions, ["2"]);
-        assert!(unread(&s, Some("1")).is_empty());
+        assert!(found.iter().all(|m| m.session.as_deref() == Some("1")));
+        assert_eq!(answer(&s, None, "late", &asked).sessions, ["1"]);
+        assert!(unread(&s, Some("2")).is_empty());
     }
 
     #[test]
@@ -2452,18 +2601,126 @@ mod message_tests {
     }
 
     #[test]
-    fn a_reply_by_the_askers_new_number_still_follows_the_asker() {
+    fn a_number_is_never_given_to_another_session() {
         let t = Temp::new();
         let s = t.store();
-        around(&s, "claude", "asker", true);
-        let asked = ask(&s, Some("1"), "question");
-        s.check_out("claude", "asker").unwrap();
-        assert_eq!(around(&s, "claude", "next", true), "1");
-        assert_eq!(around(&s, "claude", "asker", true), "2");
-        assert_eq!(answer(&s, Some("2"), "answer", &asked).sessions, ["2"]);
-        s.check_out("claude", "asker").unwrap();
-        assert_eq!(around(&s, "claude", "third", true), "2");
+        let send = |s: &Store, n: &str, text: &str| {
+            s.send_for(
+                "grok",
+                None,
+                "claude",
+                Audience::parse(Some(n)),
+                text,
+                None,
+                &Utc::now(),
+            )
+        };
+        let why = |sent: Result<Sent, StoreError>| match sent {
+            Err(StoreError::Invalid(why)) => why,
+            _ => panic!("it was sent"),
+        };
+        assert_eq!(around(&s, "claude", "first", true), "1");
+        send(&s, "1", "waiting").unwrap();
+        s.check_out("claude", "first").unwrap();
+
+        // The next session has the next number, also after a restart, and
+        // neither what waits for the first nor what is sent to it after.
+        let s = t.store();
+        assert_eq!(around(&s, "claude", "second", true), "2");
+        let refused = why(send(&s, "1", "too late"));
+        assert!(
+            refused.contains("not sent: session 1 has ended"),
+            "{refused}"
+        );
+        assert!(why(send(&s, "1,2", "both")).contains("session 1 has ended"));
+        assert!(unread(&s, Some("2")).is_empty() && unread(&s, None).is_empty());
+
+        // The first comes back: same number, and its message.
+        let s = t.store();
+        assert_eq!(around(&s, "claude", "first", false), "1");
+        assert_eq!(unread(&s, Some("1")), ["waiting"]);
+        send(&s, "1", "welcome back").unwrap();
+        assert_eq!(unread(&s, Some("1")).len(), 2);
         assert!(unread(&s, Some("2")).is_empty());
+
+        // Not a number of this agent's, or not a number at all.
+        assert_eq!(around(&s, "codex", "c", false), "3");
+        assert!(why(send(&s, "3", "x")).contains("session 3 is codex's"));
+        assert!(why(send(&s, "9", "x")).contains("no session around has the number 9"));
+        assert!(why(send(&s, "session_01abc", "x")).contains("not a session number"));
+    }
+
+    /// Each door is a process of its own: sessions that arrive at several at
+    /// the same moment still get a number each.
+    #[test]
+    fn processes_sharing_a_store_never_give_one_number_twice() {
+        const ROOT: &str = "LUCID_TEST_SHARED_ROOT";
+        const EACH: usize = 15;
+        if let Ok(root) = std::env::var(ROOT) {
+            let s = Store::open(Path::new(&root)).unwrap();
+            for i in 0..EACH {
+                around(&s, "claude", &format!("{}-{i}", std::process::id()), false);
+            }
+            return;
+        }
+        let t = Temp::new();
+        let s = t.store();
+        let name = "store::message_tests::processes_sharing_a_store_never_give_one_number_twice";
+        let doors: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([name, "--exact"])
+                    .env(ROOT, s.root())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut door in doors {
+            assert!(door.wait().unwrap().success());
+        }
+        let who = s.who(crate::util::unix_now());
+        let numbers: std::collections::BTreeSet<&str> =
+            who.iter().map(|p| p.session.as_str()).collect();
+        assert_eq!((who.len(), numbers.len()), (4 * EACH, 4 * EACH));
+    }
+
+    /// A store from before 0.32.0 has numbers only in its presence files, and
+    /// messages to numbers that have changed hands.
+    #[test]
+    fn sessions_open_during_the_upgrade_keep_their_numbers() {
+        let t = Temp::new();
+        let s = t.store();
+        let now = crate::util::unix_now();
+        let dir = s.root().join(".lucid").join("presence").join("claude");
+        fs::create_dir_all(&dir).unwrap();
+        for (id, number, at) in [
+            ("open", 3, now),
+            ("quiet", 5, now - 3600),
+            ("ended", 7, now - PRESENCE_KEPT_SECS - 10),
+        ] {
+            let entry = serde_json::json!({ "number": number, "device": "pc", "at": at });
+            fs::write(dir.join(format!("id-{id}.json")), entry.to_string()).unwrap();
+        }
+        let send = |text: &str, at: i64| {
+            let at = Utc::from_unix(at);
+            s.send_to("grok", "claude", Some("3"), text, None, &at)
+                .unwrap();
+        };
+        // Seen before any session checks in with this version, and after.
+        send("for an earlier 3", now - 86_400);
+        send("for this 3", now + 5);
+        for _ in 0..2 {
+            let listed: Vec<String> = s.who(now).into_iter().map(|p| p.session).collect();
+            assert_eq!(listed, ["3", "5"]);
+            assert_eq!(unread(&s, Some("3")), ["for this 3"]);
+            assert_eq!(unread(&s, None), ["for an earlier 3"]);
+            assert_eq!(around(&s, "claude", "open", true), "3");
+        }
+        // New ones start above every number that was ever given out twice.
+        assert_eq!(around(&s, "claude", "new", false), "100");
+        assert_eq!(around(&s, "claude", "ended", false), "101");
+        assert_eq!(around(&s, "claude", "quiet", false), "5");
     }
 
     #[test]
@@ -2483,11 +2740,13 @@ mod message_tests {
         send(Some("1"), "b");
         assert_eq!(reaches(&s), [Reach::Cloud]);
         s.messages_for("claude", Some("1"), false, true).unwrap();
-        // Idle, or a number nobody has: nobody. A cloud session is not woken
-        // for a message that does not name it.
-        for (session, text) in [(Some("2"), "c"), (Some("9"), "d"), (None, "e")] {
+        // Idle, or ended since: nobody. A cloud session is not woken for a
+        // message that does not name it.
+        around(&s, "claude", "ending", false);
+        for (session, text) in [(Some("2"), "c"), (Some("3"), "d"), (None, "e")] {
             send(session, text);
         }
+        s.check_out("claude", "ending").unwrap();
         assert_eq!(reaches(&s), [Reach::Nobody; 3]);
         around(&s, "claude", "listener", true);
         let mut now = reaches(&s);
@@ -2553,22 +2812,26 @@ mod message_tests {
         s.check_out("codex", "c").unwrap();
         assert!(s.who(1031).iter().all(|p| p.agent != "codex"));
 
-        // Three days after a session was last seen, it is off the list and its
-        // number goes to the next new session.
+        // Three days after a session was last seen, it is off the list. Its
+        // number does not go to the next new session.
         let later = 1003 + PRESENCE_KEPT_SECS + 10;
         s.check_in(&p("claude", "a", true, later)).unwrap();
         assert_eq!(s.who(later).len(), 1);
-        assert_eq!(s.check_in(&p("claude", "d", true, later)).unwrap(), "2");
+        assert_eq!(s.check_in(&p("claude", "d", true, later)).unwrap(), "4");
+        assert_eq!(s.check_in(&p("claude", "b", true, later)).unwrap(), "2");
     }
 
     #[test]
     fn one_session_can_message_another_of_the_same_agent_by_number() {
         let t = Temp::new();
         let s = t.store();
-        let now = Utc::now();
         let to = |sessions: &[&str]| {
             Audience::Sessions(sessions.iter().map(|n| n.to_string()).collect())
         };
+        for n in 1..=9 {
+            around(&s, "claude", &format!("c{n}"), false);
+        }
+        let now = Utc::now();
         // Session 5 writes to session 7 of the same agent.
         s.send_for(
             "claude",
