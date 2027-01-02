@@ -354,7 +354,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Something unique to this session that stays the same while it runs." },
+                    "id": { "type": "string", "description": "Something unique to this session that stays the same while it runs. Without it, a later session in the same folder on the same device counts as this one." },
                     "session": { "type": "string", "description": "Only for a session with no `id`: the folder it works in, to tell it from others." },
                     "title": { "type": "string", "description": "A few words on what the session is about, shown in `who`." },
                     "device": { "type": "string" },

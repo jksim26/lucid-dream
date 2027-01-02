@@ -1598,11 +1598,17 @@ impl Store {
     /// Refuses a session number that no session of `to` can be reached by, so
     /// that the sender learns it instead of the message waiting for nobody.
     fn reachable(&self, to: &str, session: &str, now: i64) -> Result<(), StoreError> {
-        let around = self.everyone_around(now);
+        let mut around = self.everyone_around(now);
+        if !around.iter().any(|a| a.presence.session == session) {
+            // Its check-in may be half written at this moment: look again.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            around = self.everyone_around(now);
+        }
+        let own = |a: &Around| a.presence.agent == to && !crate::roster::is_bare(&a.presence);
         let why = match around.iter().find(|a| a.presence.session == session) {
             Some(a) if to == EVERYONE || a.presence.agent == to => return Ok(()),
             // An agent that announces no sessions may run inside another's.
-            Some(_) if !around.iter().any(|a| a.presence.agent == to) => return Ok(()),
+            Some(_) if !around.iter().any(own) => return Ok(()),
             Some(a) => format!("session {session} is {}'s, not {to}'s", a.presence.agent),
             None => match session.parse::<u64>() {
                 Ok(n) if self.numbers(now)?.iter().any(|g| g.number == n) => format!(
@@ -1875,6 +1881,9 @@ impl Store {
         }
         let mut old = Vec::new();
         let root = self.root.join(".lucid").join("presence");
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
         for agent_dir in fs::read_dir(root).into_iter().flatten().flatten() {
             let agent = agent_dir.file_name().to_string_lossy().into_owned();
             for file in fs::read_dir(agent_dir.path())
@@ -1895,13 +1904,11 @@ impl Store {
                 old.push((at, entry["number"].as_u64().unwrap_or(0), key, since));
             }
         }
-        if old.is_empty() {
-            return Ok(Vec::new());
-        }
+        let highest = old.iter().map(|(_, number, ..)| *number).max();
         // Of two with one number, it is the one seen last that goes by it.
         old.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
         let mut given = vec![Given {
-            number: REUSED_UP_TO,
+            number: REUSED_UP_TO.max(highest.unwrap_or(0)),
             key: "-".into(),
             since: 0,
         }];
@@ -1923,6 +1930,7 @@ impl Store {
     /// is a process of its own.
     fn number_for(&self, key: &str, now: i64) -> Result<u64, StoreError> {
         let path = self.numbers_file();
+        fs::create_dir_all(self.root.join(".lucid"))?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1970,8 +1978,10 @@ impl Store {
             .join(".lucid")
             .join("presence")
             .join(&presence.agent);
-        fs::create_dir_all(&dir)?;
+        // First the number: a store that has presence files but no list of
+        // numbers is taken for one from before there was a list.
         let number = self.number_for(&session_key_of(&presence.agent, &file), presence.at)?;
+        fs::create_dir_all(&dir)?;
         let mine = dir.join(file);
         let before = fs::read_to_string(&mine)
             .ok()
@@ -2643,9 +2653,24 @@ mod message_tests {
         assert_eq!(unread(&s, Some("1")).len(), 2);
         assert!(unread(&s, Some("2")).is_empty());
 
+        // An agent with no session of its own may run inside one of these.
+        let bare = Presence {
+            agent: "messenger".into(),
+            id: String::new(),
+            session: String::new(),
+            title: String::new(),
+            device: String::new(),
+            project: String::new(),
+            live: false,
+            at: crate::util::unix_now(),
+        };
+        assert_eq!(s.check_in(&bare).unwrap(), "3");
+        s.send_to("grok", "messenger", Some("2"), "x", None, &Utc::now())
+            .unwrap();
+
         // Not a number of this agent's, or not a number at all.
-        assert_eq!(around(&s, "codex", "c", false), "3");
-        assert!(why(send(&s, "3", "x")).contains("session 3 is codex's"));
+        assert_eq!(around(&s, "codex", "c", false), "4");
+        assert!(why(send(&s, "4", "x")).contains("session 4 is codex's"));
         assert!(why(send(&s, "9", "x")).contains("no session around has the number 9"));
         assert!(why(send(&s, "session_01abc", "x")).contains("not a session number"));
     }
@@ -2721,6 +2746,12 @@ mod message_tests {
         assert_eq!(around(&s, "claude", "new", false), "100");
         assert_eq!(around(&s, "claude", "ended", false), "101");
         assert_eq!(around(&s, "claude", "quiet", false), "5");
+
+        // Also when every session had ended by then.
+        let t = Temp::new();
+        let s = t.store();
+        fs::create_dir_all(s.root().join(".lucid").join("presence").join("claude")).unwrap();
+        assert_eq!(around(&s, "claude", "new", false), "100");
     }
 
     #[test]
