@@ -308,7 +308,7 @@ fn tools() -> Value {
                     "to": { "type": "string", "description": "The agent's name, e.g. claude, codex or grok, or \"all\" for every agent. It may be your own agent name when `session` names another of its sessions." },
                     "text": { "type": "string" },
                     "re": { "type": "string", "description": "Path of the message this replies to, if any." },
-                    "session": { "type": "string", "description": "Which session of that agent, by its number in `who`: one (\"3\"), several (\"1,3\"), or \"all\" for every session. Omit it and exactly one session gets the message: the one you are replying to if `re` is set, otherwise one that is listening now. A reply whose session is unknown or gone is given to none, and the answer says so." },
+                    "session": { "type": "string", "description": "Which session of that agent, by its number in `who`: one (\"3\"), several (\"1,3\"), or \"all\" for every session. Omit it and exactly one session gets the message: the one you are replying to if `re` is set, otherwise one that is listening now. A number belongs to one session for good: if that session has ended, nothing is sent and the answer says so. A reply whose session is unknown or gone is given to none, and the answer says that too." },
                     "from_session": { "type": "string", "description": "Your own session number, if you have one, so that a reply to this message comes back to your session. Without it, a reply reaches no session by itself." }
                 },
                 "required": ["to", "text"]
@@ -350,11 +350,11 @@ fn tools() -> Value {
         },
         {
             "name": "check_in",
-            "description": "Announce this session so other agents can see it with `who` and address it. Returns the session's number, which stays the same while the session keeps checking in. Pass it as `session` to `messages`.",
+            "description": "Announce this session so other agents can see it with `who` and address it. Returns the session's number, which is its own for good: no other session ever gets it, and a session that comes back has the same one. Pass it as `session` to `messages`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Something unique to this session that stays the same while it runs." },
+                    "id": { "type": "string", "description": "Something unique to this session that stays the same while it runs. Without it, a later session in the same folder on the same device counts as this one." },
                     "session": { "type": "string", "description": "Only for a session with no `id`: the folder it works in, to tell it from others." },
                     "title": { "type": "string", "description": "A few words on what the session is about, shown in `who`." },
                     "device": { "type": "string" },
@@ -508,22 +508,17 @@ fn found_lines(found: &crate::store::Search) -> String {
 /// Why a reply to `to` went to no session, and what its sender can do about
 /// it; `sessions` says whether `to` has any to choose from.
 fn held_back(why: &Held, to: &str, sessions: bool) -> String {
-    let (why, number) = match why {
-        Held::Unknown => (
-            "the message you replied to does not say which session sent it".to_string(),
-            None,
+    let why = match why {
+        Held::Unknown => {
+            "the message you replied to does not say which session sent it".to_string()
+        }
+        Held::Unconfirmed(n) => format!(
+            "the message you replied to names session {n}, but it is not recorded which \
+             session had that number then"
         ),
-        Held::Unconfirmed(n) => (
-            format!(
-                "the message you replied to names session {n}, but it is not recorded which \
-                 session had that number then"
-            ),
-            Some(n),
-        ),
-        Held::Gone(n) => (
-            format!("the session that sent the message you replied to (then {n}) is not around"),
-            Some(n),
-        ),
+        Held::Gone(n) => {
+            format!("the session that sent the message you replied to (then {n}) is not around")
+        }
     };
     let mut told = format!("{why}. The reply waits unread until {to} asks for its messages");
     if sessions {
@@ -531,12 +526,6 @@ fn held_back(why: &Held, to: &str, sessions: bool) -> String {
             ". To reach a session, send it again with `session` set to its \
              number in `who`",
         );
-        // With `re`, the old number still means the session that asked.
-        if let Some(n) = number {
-            told.push_str(&format!(
-                " (for whichever session is {n} now, leave out `re`)"
-            ));
-        }
     } else {
         told.push_str(&format!(
             "; `who` lists no session of {to} to name with `session` instead"
@@ -1024,7 +1013,7 @@ fn call_tool(
                     let hint = hint.or_else(|| {
                         (unassigned > 0).then(|| {
                             format!(
-                                "{unassigned} unread reply(ies) for {who} belong to no known \
+                                "{unassigned} unread message(s) for {who} belong to no known \
                                  session. If you are waiting for an answer, call `messages` \
                                  without `session` to see them."
                             )
@@ -1408,7 +1397,7 @@ mod tests {
         );
         assert!(mail("1").starts_with("no new messages"));
         assert!(mail("2").contains("Result one."));
-        // Once that session has ended, its successor's number is not used.
+        // Once that session has ended, the one after it is not told.
         let id = run("Second");
         call(
             &s,
@@ -2140,7 +2129,7 @@ mod tests {
             assert_eq!(text(&call(&s, "claude", "messages", args)), "[]");
         }
         let mine = call(&s, "claude", "messages", json!({ "session": "1" }));
-        assert!(text(&mine).starts_with("no new messages\n1 unread reply(ies)"));
+        assert!(text(&mine).starts_with("no new messages\n1 unread message(s)"));
         // An asker that was away gets its reply pushed when it is back.
         let asker = || call(&s, "claude", "check_in", live("asker"));
         assert_eq!(text(&asker()), "2");

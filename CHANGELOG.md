@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.32.0 (2027-01-02)
+
+- A session number belongs to one session for good. It used to go to the next
+  new session once its own had ended, so a message could reach the wrong one.
+  Now a new session gets the next number and a session that comes back has the
+  one it had, also after a restart and when several doors share a store.
+- `send` to the number of a session that has ended, of another agent or that
+  nobody has is refused and says why, instead of storing a message that nobody
+  would read.
+- When you upgrade, open sessions keep their numbers and new ones start at 100,
+  so an old number written down somewhere never means a new session. A message
+  still waiting for a number that changed hands before the upgrade is given to
+  no session: `messages` without `session` returns it.
+
 ## 0.31.0 (2026-12-31)
 
 - The Gemini app can connect directly as the agent `gemini`, through the same

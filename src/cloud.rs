@@ -165,19 +165,19 @@ mod tests {
     }
 
     #[test]
-    fn a_reassigned_number_wakes_only_the_session_that_holds_it_now() {
+    fn a_number_wakes_only_the_session_it_was_given_to() {
         let t = Temp::new();
         let s = t.store();
         let start = 1_800_000_000;
         assert_eq!(check_in(&s, A, start), "1");
-        // A is gone for four days; its number goes to B.
+        // A is gone for four days; its number does not go to B.
         let later = start + 4 * DAY;
-        assert_eq!(check_in(&s, B, later), "1");
-        assert_eq!(woken(&s, "1", later), [B]);
-        // A comes back under a new number, and each is woken for its own.
-        assert_eq!(check_in(&s, A, later + 1), "2");
-        assert_eq!(woken(&s, "1", later + 1), [B]);
-        assert_eq!(woken(&s, "2", later + 1), [A]);
+        assert_eq!(check_in(&s, B, later), "2");
+        assert!(woken(&s, "1", later).is_empty());
+        // A comes back under its own number, and each is woken for its own.
+        assert_eq!(check_in(&s, A, later + 1), "1");
+        assert_eq!(woken(&s, "1", later + 1), [A]);
+        assert_eq!(woken(&s, "2", later + 1), [B]);
     }
 
     #[test]
@@ -188,9 +188,9 @@ mod tests {
         assert_eq!(check_in(&s, A, start), "1");
         assert_eq!(woken(&s, "1", start + DAY), [A]);
         assert!(woken(&s, "1", start + 4 * DAY).is_empty());
-        // A local session that takes the number over is not a cloud wake.
-        assert_eq!(check_in(&s, "local", start + 4 * DAY), "1");
-        assert!(woken(&s, "1", start + 4 * DAY).is_empty());
+        // Nor is a local session that comes after it.
+        assert_eq!(check_in(&s, "local", start + 4 * DAY), "2");
+        assert!(woken(&s, "2", start + 4 * DAY).is_empty());
     }
 
     #[test]
